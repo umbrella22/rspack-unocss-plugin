@@ -12,6 +12,14 @@ on:
         required: false
         type: boolean
         default: true
+      publish_mode:
+        description: Direct publishing requires npm publish permission; staged publishing requires approval on npm.
+        required: false
+        type: choice
+        options:
+          - staged
+          - direct
+        default: staged
       attach_github_release:
         description: Attach the build artifact to the existing GitHub Release.
         required: false
@@ -36,9 +44,11 @@ jobs:
 
       - name: Validate requested tag matches checked out commit
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag_name }}
         run: |
-          git fetch --force --tags
-          tag_ref="refs/tags/${{ inputs.tag_name }}"
+          git fetch --tags
+          tag_ref="refs/tags/${RELEASE_TAG}"
           if ! git rev-parse --verify "${tag_ref}" >/dev/null 2>&1; then
             echo "Tag ${tag_ref} does not exist." >&2
             exit 1
@@ -52,6 +62,12 @@ jobs:
             exit 1
           fi
 
+          package_version="$(node -p "require('./packages/rspack-unocss-plugin/package.json').version")"
+          if [ "${RELEASE_TAG}" != "v${package_version}" ]; then
+            echo "Tag ${RELEASE_TAG} does not match package version ${package_version}." >&2
+            exit 1
+          fi
+
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
 
@@ -59,8 +75,13 @@ jobs:
         uses: actions/setup-node@v6
         with:
           node-version: 24
+          check-latest: true
           cache: pnpm
           registry-url: https://registry.npmjs.org
+
+      - name: Set up npm for trusted publishing
+        if: inputs.publish_npm == true
+        run: npm install --global npm@12.0.2
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -68,11 +89,23 @@ jobs:
       - name: Build
         run: pnpm build
 
-      - name: Publish to npm
+      # pnpm resolves catalog: and workspace: dependencies in the tarball.
+      # npm handles OIDC authentication for both publication modes.
+      - name: Pack for npm
         if: inputs.publish_npm == true
-        run: pnpm --filter rspack-unocss-plugin publish --no-git-checks --access public --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          cp LICENSE packages/rspack-unocss-plugin/LICENSE
+          pnpm --filter rspack-unocss-plugin pack --pack-destination "$RUNNER_TEMP/npm-package"
+
+      - name: Publish to npm with OIDC
+        if: inputs.publish_npm == true && inputs.publish_mode == 'direct'
+        run: npm publish "$RUNNER_TEMP/npm-package/"*.tgz --access public --provenance
+
+      - name: Stage on npm with OIDC
+        if: inputs.publish_npm == true && inputs.publish_mode == 'staged'
+        run: |
+          npm stage publish "$RUNNER_TEMP/npm-package/"*.tgz --access public --provenance
+          echo 'Package staged on npm. A maintainer must approve it on npm before it becomes publicly available.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Attach build artifact to GitHub Release
         if: inputs.attach_github_release == true
