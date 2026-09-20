@@ -1,12 +1,10 @@
-import { createHash } from "node:crypto";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import {
-  Compilation,
   rspack,
-  sources,
   type Compiler,
+  type Module,
   type RspackPluginInstance,
 } from "@rspack/core";
 import {
@@ -24,14 +22,10 @@ import type {
   UnoCSSRspackNativePluginOptions,
 } from "./types.js";
 import {
-  getLayerPlaceholder,
   getUnoCssLayer,
-  getVirtualModuleContent,
   getVirtualPath,
-  HASH_PLACEHOLDER_RE,
   isUnoCssId,
   LAYER_MARK_ALL,
-  LAYER_PLACEHOLDER_RE,
   UNO_CSS_ID_RE,
 } from "./virtual.js";
 
@@ -63,7 +57,6 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
     );
     const unoId = createContextId();
     const context = createUnoCSSNativeContext(options);
-    registerContext(unoId, context);
 
     // Maps every virtual CSS path to the layer it represents. Seeded with the
     // main `uno.css` module plus the common layers, then grown on demand when a
@@ -71,17 +64,22 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
     const pathLayers = new Map<string, string>(
       createVirtualCssModules(options).map((item) => [item.path, item.layer]),
     );
+    const virtualCss = new Map(
+      Array.from(pathLayers.keys(), (path) => [path, ""]),
+    );
+    registerContext(unoId, context, virtualCss);
     const virtualModules = new rspack.experiments.VirtualModulesPlugin(
-      Object.fromEntries(
-        Array.from(pathLayers, ([path, layer]) => [
-          path,
-          getLayerPlaceholder(layer),
-        ]),
-      ),
+      Object.fromEntries(virtualCss),
     );
 
     virtualModules.apply(compiler);
-    replaceUnoRequests(compiler, options, virtualModules, pathLayers);
+    replaceUnoRequests(
+      compiler,
+      options,
+      virtualModules,
+      pathLayers,
+      virtualCss,
+    );
 
     // Inject the fallback CSS rule before the loader rule so the loader's
     // function-based `test` does not confuse the existing-CSS-rule detection.
@@ -90,10 +88,6 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
     }
 
     injectLoaderRule(compiler, options, unoId);
-
-    warnIfCssExperimentDisabled(compiler);
-
-    const lastHash = new Map<string, string>();
 
     compiler.hooks.watchRun.tapPromise(this.name, async (watchCompiler) => {
       // Evict tokens of files that left the graph so deleted classes do not
@@ -124,146 +118,82 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
     });
 
     compiler.hooks.thisCompilation.tap(this.name, (compilation) => {
-      if (options.watch) {
-        compilation.hooks.finishModules.tapPromise(this.name, async () => {
-          // Register config files as watch dependencies even when the config
-          // is broken.  `resolveConfigFiles` populates `context.configFiles`
-          // before `createUnoGenerator` (which may throw), so the paths are
-          // available regardless of `ready` resolution.  If we skip this step
-          // on failure, the watcher never learns about the config files and
-          // cannot trigger a rebuild when the user fixes the config — they
-          // would be forced to manually restart the dev server.
-          for (const file of context.configFiles)
-            compilation.fileDependencies.add(file);
-
-          try {
-            await context.ready;
-          } catch (error) {
-            // A broken config makes `ready` reject. Module eviction is
-            // non-critical when the generator cannot be created — skip it so
-            // the build can still complete (without UnoCSS) and the user sees
-            // other errors.  Config files were already registered above, so
-            // the watcher will retry once the user fixes the config.
-            compiler
-              .getInfrastructureLogger(this.name)
-              .warn(
-                `Skipping UnoCSS module eviction: ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-            return;
-          }
-          // Evict modules that have left the graph without being deleted on
-          // disk (e.g. an import was removed while the file still exists).
-          // `watchRun`'s `removedFiles` only covers on-disk deletion, so without
-          // this diff the dropped module's tokens would linger in the generate()
-          // union and the per-module caches would grow without bound across a
-          // long watch session.
-          const currentModules = new Set<string>();
-          for (const module of compilation.modules) {
-            const resource = (module as { resource?: string }).resource;
-            if (
-              typeof resource === "string" &&
-              context.shouldExtract(resource)
-            ) {
-              currentModules.add(resource);
-            }
-          }
-          context.evictModulesNotIn(currentModules);
-        });
-      }
-
-      compilation.hooks.processAssets.tapPromise(
-        {
-          name: this.name,
-          stage: Compilation.PROCESS_ASSETS_STAGE_OPTIMIZE,
-        },
-        async () => {
-          // Resolve the config first. A broken config makes the generator
-          // unusable — there is nothing to generate, so bail early.
-          try {
-            await context.ready;
-          } catch (error) {
-            compiler
-              .getInfrastructureLogger(this.name)
-              .warn(
-                `UnoCSS config failed to load: ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-            return;
-          }
-
-          // External content extraction (content.inline / content.filesystem)
-          // is best-effort. If it fails — a globbed file became unreadable, an
-          // inline function threw — the atomic-commit pattern in
-          // `extractExternalContent` preserves the last-good external tokens.
-          // Continue to `generate()` with module tokens + stale external tokens
-          // so the build still produces UnoCSS for source-file classes.
-          try {
-            await context.extractExternalContent();
-          } catch (error) {
-            compiler
-              .getInfrastructureLogger(this.name)
-              .warn(
-                `Failed to extract external UnoCSS content: ${
-                  error instanceof Error ? error.message : String(error)
-                }`,
-              );
-          }
-          // Register filesystem content files as watch dependencies after they
-          // are populated by `extractExternalContent`. Doing this in
-          // `finishModules` (which runs before `processAssets`) would miss them
-          // on the first build, so edits right after startup went unnoticed.
+      compilation.hooks.finishModules.tapPromise(this.name, async (modules) => {
+        try {
+          await context.ready;
+        } catch (error) {
+          compiler
+            .getInfrastructureLogger(this.name)
+            .warn(
+              `UnoCSS config failed to load: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          return;
+        } finally {
+          // Keep failed config loads watched so fixing the file can recover.
           if (options.watch) {
-            for (const file of context.filesystemFiles)
+            for (const file of context.configFiles)
               compilation.fileDependencies.add(file);
           }
-          const result = await context.generate();
-          // Collect layers imported via a dedicated `uno:<layer>.css` request
-          // by scanning the module graph rather than a resolve hook:
-          // unchanged modules are cached and skip the factory on watch
-          // rebuilds, so their requests would not be observed otherwise.
-          // A virtual module only enters `compilation.modules` when something
-          // actually imports it, so this reflects the true import set.
-          const excludes = collectImportedLayers(compilation, pathLayers);
+        }
 
-          for (const asset of compilation.getAssets()) {
-            if (!asset.name.endsWith(".css")) continue;
-            const original = asset.source.source().toString();
-            if (!original.includes("#unocss-")) continue;
-            const replaced = replacePlaceholders(original, result, excludes);
-            if (replaced !== original) {
-              compilation.updateAsset(
-                asset.name,
-                new sources.RawSource(replaced),
-              );
-            }
+        const currentModules = new Set<string>();
+        const cssModules: Array<{
+          module: Module;
+          resource: string;
+          layer: string;
+        }> = [];
+        const importedLayers = new Set<string>();
+        for (const module of modules) {
+          if (!(module instanceof rspack.NormalModule)) continue;
+          const resource = module.resource;
+          if (typeof resource !== "string") continue;
+          const layer = pathLayers.get(resource);
+          if (layer !== undefined) {
+            cssModules.push({ module, resource, layer });
+            if (layer !== LAYER_MARK_ALL) importedLayers.add(layer);
+          } else if (context.shouldExtract(resource)) {
+            currentModules.add(resource);
           }
+        }
+        context.evictModulesNotIn(currentModules);
 
-          // In watch mode, refresh each virtual module's hash placeholder so a
-          // changed layer alters the chunk hash and HMR re-emits the asset.
-          if (!compiler.watchMode) return;
-          for (const [virtualPath, layer] of pathLayers) {
-            const css = getLayerCss(result, layer, excludes);
-            const hash = getHash(css);
-            if (lastHash.get(virtualPath) === hash) continue;
-            lastHash.set(virtualPath, hash);
-            virtualModules.writeModule(
-              virtualPath,
-              getVirtualModuleContent(layer, hash),
+        try {
+          await context.extractExternalContent();
+        } catch (error) {
+          // The context preserves the last successful external token set.
+          compiler
+            .getInfrastructureLogger(this.name)
+            .warn(
+              `Failed to extract external UnoCSS content: ${error instanceof Error ? error.message : String(error)}`,
             );
-          }
-        },
-      );
+        }
+        if (options.watch) {
+          for (const file of context.filesystemFiles)
+            compilation.fileDependencies.add(file);
+        }
+        if (cssModules.length === 0) return;
+
+        const result = await context.generate();
+        const excludes = [...importedLayers];
+        for (const { module, resource, layer } of cssModules) {
+          const css = getLayerCss(result, layer, excludes);
+          if (virtualCss.get(resource) === css) continue;
+          virtualCss.set(resource, css);
+          // Re-run the CSS loader chain before sealing. The native parser,
+          // content hashes, CSS-only entries and HMR all see the final CSS.
+          // Serving it through the loader avoids virtual-file writes that
+          // would schedule an unnecessary second watch compilation.
+          await new Promise<void>((resolve, reject) => {
+            compilation.rebuildModule(module, (error) => {
+              if (error) reject(error);
+              else resolve();
+            });
+          });
+        }
+      });
     });
 
-    const shutdown = (
-      compiler.hooks as {
-        shutdown?: { tap(name: string, fn: () => void): void };
-      }
-    ).shutdown;
-    shutdown?.tap(this.name, () => unregisterContext(unoId));
+    compiler.hooks.shutdown.tap(this.name, () => unregisterContext(unoId));
 
     if (context.profile.enabled) {
       reportProfileOnDone(compiler, context, this.name);
@@ -354,6 +284,7 @@ function replaceUnoRequests(
   options: ResolvedUnoCSSRspackNativePluginOptions,
   virtualModules: InstanceType<typeof rspack.experiments.VirtualModulesPlugin>,
   pathLayers: Map<string, string>,
+  virtualCss: Map<string, string>,
 ) {
   new rspack.NormalModuleReplacementPlugin(UNO_CSS_ID_RE, (data) => {
     const request = data.request;
@@ -367,7 +298,8 @@ function replaceUnoRequests(
     // static `uno:<layer>.css` request resolves without prior discovery.
     if (!pathLayers.has(virtualPath)) {
       pathLayers.set(virtualPath, layerName);
-      virtualModules.writeModule(virtualPath, getLayerPlaceholder(layerName));
+      virtualCss.set(virtualPath, "");
+      virtualModules.writeModule(virtualPath, "");
     }
 
     data.request = virtualPath;
@@ -381,8 +313,24 @@ function injectLoaderRule(
 ) {
   const sourceFilter = createSourceFilter(options);
   const rules = compiler.options.module.rules;
+  const use = [
+    {
+      loader: loaderPath,
+      options: { unoId, watch: options.watch },
+      parallel: false,
+      cache: false,
+    },
+  ];
   rules.unshift({
     enforce: "pre",
+    include: path.dirname(getVirtualPath(options.root)) + path.sep,
+    // These imports provide global styles, including in sideEffects: false apps.
+    sideEffects: true,
+    use,
+  });
+  rules.unshift({
+    enforce: "pre",
+    resourceQuery: /^$/,
     // `sourceFilter` is the single source of truth for which files to extract:
     // it already honours the user's `include`/`exclude` (and excludes
     // `node_modules` by default). A hard-coded rule-level `exclude` here would
@@ -395,20 +343,9 @@ function injectLoaderRule(
     // registry, which a worker thread cannot reach. This stays correct even if
     // Rspack ever defaults loaders to parallel — other loaders (swc, vue) can
     // still opt into `parallel` independently without affecting UnoCSS.
-    use: [{ loader: loaderPath, options: { unoId }, parallel: false }],
+    // Per-loader cache hits skip the token/virtual-CSS state in this process.
+    use,
   });
-}
-
-function replacePlaceholders(
-  source: string,
-  result: GenerateResult,
-  excludes?: string[],
-): string {
-  return source
-    .replace(HASH_PLACEHOLDER_RE, "")
-    .replace(LAYER_PLACEHOLDER_RE, (_match, layer: string) =>
-      getLayerCss(result, layer.trim(), excludes),
-    );
 }
 
 function getLayerCss(
@@ -423,33 +360,6 @@ function getLayerCss(
   if (layer === LAYER_MARK_ALL)
     return result.getLayers(undefined, excludes) ?? "";
   return result.getLayer(layer) ?? "";
-}
-
-/**
- * Returns the layers imported through a dedicated `uno:<layer>.css` request in
- * the current compilation, derived from the module graph. A virtual module is
- * only present in `compilation.modules` when something imports it, so this is
- * accurate regardless of module caching (unchanged modules skip the factory on
- * watch rebuilds, which would hide a resolve-hook-based approach).
- */
-function collectImportedLayers(
-  compilation: Compilation,
-  pathLayers: Map<string, string>,
-): string[] {
-  const layers = new Set<string>();
-  for (const module of compilation.modules) {
-    const resource = (module as { resource?: string }).resource;
-    if (typeof resource === "string" && pathLayers.has(resource)) {
-      const layer = pathLayers.get(resource);
-      // The all-layers `uno.css` module is not a separately-imported layer.
-      if (layer && layer !== LAYER_MARK_ALL) layers.add(layer);
-    }
-  }
-  return [...layers];
-}
-
-function getHash(input: string) {
-  return createHash("sha256").update(input).digest("hex").slice(0, 8);
 }
 
 function injectCssRule(
@@ -515,45 +425,6 @@ function matchesCssTest(test: unknown): boolean {
  */
 function matchesCssRegExp(re: RegExp): boolean {
   return new RegExp(re.source, re.flags.replace("g", "")).test("uno.css");
-}
-
-function warnIfCssExperimentDisabled(compiler: Compiler) {
-  const experimentsCss = compiler.options.experiments?.css;
-
-  // Explicitly enabled — nothing to warn about.
-  if (experimentsCss === true) return;
-
-  // Not explicitly configured: on Rspack >= 2.x native CSS is the default,
-  // so the warning is unnecessary.
-  if (experimentsCss === undefined) {
-    const rspackVersion = getRspackMajorVersion(compiler);
-    if (rspackVersion !== null && rspackVersion >= 2) return;
-  }
-
-  compiler
-    .getInfrastructureLogger("UnoCSSRspackNativePlugin")
-    .warn(
-      "Rspack native CSS experiment is not enabled. Add `experiments: { css: true }` or provide your own CSS handling rule for `uno.css`.",
-    );
-}
-
-/**
- * Extracts the Rspack major version from the compiler instance.
- * Returns `null` if the version cannot be determined.
- */
-function getRspackMajorVersion(compiler: Compiler): number | null {
-  try {
-    const version = (
-      compiler as Compiler & { webpack?: { rspackVersion?: string } }
-    ).webpack?.rspackVersion;
-    if (typeof version === "string") {
-      const major = Number.parseInt(version, 10);
-      return Number.isNaN(major) ? null : major;
-    }
-    return null;
-  } catch {
-    return null;
-  }
 }
 
 export { getUnoCssLayer, getVirtualPath, isUnoCssId };

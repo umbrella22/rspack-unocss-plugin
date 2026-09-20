@@ -54,8 +54,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
-        with:
-          version: 10.12.4
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -82,6 +80,5 @@ jobs:
         with:
           tag_name: ${{ inputs.tag_name }}
           files: |
-            packages/rspack-unocss-plugin/dist/index.mjs
-            packages/rspack-unocss-plugin/dist/loader.mjs
+            packages/rspack-unocss-plugin/dist/*
           fail_on_unmatched_files: false

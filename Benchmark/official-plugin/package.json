@@ -16,7 +16,7 @@
     "@rspack/dev-server": "catalog:",
     "@types/node": "catalog:",
     "@unocss/preset-wind4": "catalog:",
-    "@unocss/webpack": "66.7.0",
+    "@unocss/webpack": "catalog:",
     "rspack-vue-loader": "catalog:",
     "typescript": "catalog:",
     "unocss": "catalog:"

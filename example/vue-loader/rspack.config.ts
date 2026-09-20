@@ -16,9 +16,6 @@ export default defineConfig({
   resolve: {
     extensions: ["...", ".ts", ".jsx", ".vue"],
   },
-  experiments: {
-    css: true,
-  },
   module: {
     rules: [
       {

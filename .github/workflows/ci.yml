@@ -24,8 +24,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
-        with:
-          version: 10.12.4
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -36,11 +34,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Typecheck
+        run: pnpm typecheck
+
       - name: Test
         run: pnpm test
 
-      - name: Build
-        run: pnpm build
+      - name: Build examples
+        run: pnpm examples:build
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7

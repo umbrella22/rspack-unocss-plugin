@@ -2,7 +2,7 @@
 
 A native Rspack integration for UnoCSS that generates virtual UnoCSS styles and feeds them into Rspack's native CSS pipeline.
 
-This package is designed for projects that want UnoCSS to work as a first-class Rspack plugin instead of going through the webpack compatibility integration. It provides `uno.css` virtual modules, layer-specific CSS entries, config loading, filesystem extraction, transformer execution, and automatic CSS rule integration for Rspack 1.5+ and Rspack 2.x.
+This package is designed for projects that want UnoCSS to work as a first-class Rspack plugin instead of going through the webpack compatibility integration. It provides `uno.css` virtual modules, layer-specific CSS entries, config loading, filesystem extraction, transformer execution, and automatic CSS rule integration for Rspack 2.2.6 and later within the 2.x release line.
 
 > Status: this project is currently a focused native-integration prototype. The core virtual CSS, extraction, transformer, layer, watch dependency, benchmark, and example workflows are implemented. Some advanced parity features from the official webpack integration are still being refined.
 
@@ -19,7 +19,7 @@ That path is not a real file on disk. It is a Vue SFC style sub-request generate
 This plugin takes a Rspack-native approach instead:
 
 - Resolve `uno.css` and `uno:*` layer requests to Rspack virtual modules.
-- Generate CSS through UnoCSS directly and write it into Rspack's virtual module store.
+- Generate CSS through UnoCSS after source modules finish, then rebuild imported virtual CSS modules before Rspack seals the compilation.
 - Let Rspack native CSS process the generated CSS instead of relying on webpack CSS assumptions.
 - Avoid reading Vue style sub-requests as real files.
 - Keep Vue, native CSS, scoped styles, CSS Modules, and extraction behavior on the standard Rspack pipeline.
@@ -42,14 +42,14 @@ The result is not intended to replace UnoCSS itself. UnoCSS still owns scanning,
 
 | Module       | Status      | Core capabilities                                                                                                                            | Main files                                                                                         |
 | ------------ | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Plugin entry | Implemented | Rspack plugin class, option resolution, virtual module setup, request replacement, loader/CSS rule injection, `processAssets` generation     | [`src/index.ts`](./packages/rspack-unocss-plugin/src/index.ts)                                     |
+| Plugin entry | Implemented | Rspack plugin class, option resolution, virtual module setup, request replacement, loader/CSS rule injection, `finishModules` generation and native CSS module rebuilds     | [`src/index.ts`](./packages/rspack-unocss-plugin/src/index.ts)                                     |
 | Context      | Implemented | UnoCSS generator creation, config loading, per-module token caches, inline/filesystem content extraction, CSS generation                     | [`src/context.ts`](./packages/rspack-unocss-plugin/src/context.ts)                                 |
-| Loader       | Implemented | Runs transformers and token extraction on modules in the build graph, skips query sub-requests and virtual CSS                               | [`src/loader.ts`](./packages/rspack-unocss-plugin/src/loader.ts)                                   |
+| Loader       | Implemented | Transforms source modules, extracts tokens, supplies virtual CSS, and skips query sub-requests                               | [`src/loader.ts`](./packages/rspack-unocss-plugin/src/loader.ts)                                   |
 | Registry     | Implemented | Connects the loader to the plugin's UnoCSS context via a per-plugin id                                                                       | [`src/registry.ts`](./packages/rspack-unocss-plugin/src/registry.ts)                               |
-| Virtual CSS  | Implemented | `uno.css`, `virtual:uno.css`, `uno:<layer>.css`, query-tolerant matching, deterministic paths, layer/hash placeholders                       | [`src/virtual.ts`](./packages/rspack-unocss-plugin/src/virtual.ts)                                 |
+| Virtual CSS  | Implemented | `uno.css`, `virtual:uno.css`, `uno:<layer>.css`, query-tolerant matching, deterministic paths and layer selection                       | [`src/virtual.ts`](./packages/rspack-unocss-plugin/src/virtual.ts)                                 |
 | Transformers | Implemented | Runs UnoCSS source transformers in `pre`, `default`, and `post` order, rewrites source, combines maps, supports `idFilter` and skip comments | [`src/transformers.ts`](./packages/rspack-unocss-plugin/src/transformers.ts)                       |
 | Options      | Implemented | Public plugin options and resolved internal options                                                                                          | [`src/types.ts`](./packages/rspack-unocss-plugin/src/types.ts)                                     |
-| Tests        | Implemented | Virtual CSS matching, placeholders, transformer rewriting, source filter, and per-module extraction coverage                                 | [`test`](./packages/rspack-unocss-plugin/test)                                                     |
+| Tests        | Implemented | Virtual CSS matching, transformers, extraction, real compilations, CSS HMR, and cache coverage                                 | [`test`](./packages/rspack-unocss-plugin/test)                                                     |
 | Example app  | Implemented | Vue + Rspack + native CSS + UnoCSS plugin usage                                                                                              | [`example`](./example)                                                                             |
 | Benchmark    | Implemented | Local-vs-official plugin comparison with generated Vue fixtures and CI summary output                                                        | [`Benchmark`](./Benchmark), [`.github/workflows/benchmark.yml`](./.github/workflows/benchmark.yml) |
 
@@ -58,14 +58,14 @@ The result is not intended to replace UnoCSS itself. UnoCSS still owns scanning,
 - **Virtual module replacement**: Replaces static imports for `uno.css`, `virtual:uno.css`, `uno:preflights.css`, `uno:default.css`, `uno:shortcuts.css`, and `uno:utilities.css` with virtual CSS module paths.
 - **Dynamic layer path creation**: Handles layer requests matching `^(?:virtual:)?uno(?::(.+))?\.css(?:\?.*)?$`, maps them to deterministic internal paths, and registers unknown layers as virtual modules on first sight.
 - **Automatic CSS rule injection**: Adds a fallback `{ test: /\.css$/, type: "css/auto" }` rule when no existing CSS rule is detected, optionally routed through `builtin:lightningcss-loader`.
-- **Native CSS warning**: Emits an infrastructure warning if `experiments.css` is not enabled and no explicit CSS handling is expected.
+- **Rspack 2 native CSS**: Uses CSS module rules directly; `experiments.css` is no longer required.
 - **Config loading**: Loads `unocss.config.*` or `uno.config.*` through `@unocss/config`, or accepts an inline UnoCSS config object.
 - **Loader-based extraction**: A Rspack loader scans modules as they pass through the build graph, with default extensions for Vue, Svelte, Astro, JSX, TSX, JavaScript, TypeScript, HTML, Markdown, and MDX, and per-module token caches for fine-grained watch rebuilds.
 - **Custom include/exclude**: Supports string glob includes and RegExp includes/excludes for focused extraction.
 - **UnoCSS `content.filesystem`**: Includes filesystem patterns declared by UnoCSS config.
 - **UnoCSS `content.inline`**: Extracts tokens from inline content entries, including async content functions.
 - **Transformer pipeline**: Runs configured UnoCSS transformers in `pre`/`default`/`post` order, rewriting module source and forwarding combined source maps.
-- **Placeholder-based generation**: Replaces layer/hash placeholders in emitted CSS assets during `processAssets`, invalidating chunk hashes so watch mode re-emits changed CSS.
+- **CSS generation before sealing**: Generates styles in `finishModules` and uses `compilation.rebuildModule` to feed them through CSS loaders, native parsing, content hashing, and HMR in the same compilation.
 - **Production minification**: Uses `uno.generate(tokens, { minify })` based on Rspack production mode.
 - **Watch dependencies**: Registers config files and `content.filesystem` files as compilation dependencies and reloads config on change when watch mode is enabled.
 
@@ -73,14 +73,28 @@ The result is not intended to replace UnoCSS itself. UnoCSS still owns scanning,
 
 - **Module-graph extraction**: Tokens are extracted by a Rspack loader as modules pass through the build graph, with per-module token caches. Watch rebuilds only re-run changed modules instead of rescanning the whole filesystem.
 - **Transformer source maps**: UnoCSS transformers now rewrite the actual module source and their source maps are combined and forwarded to Rspack, so variant groups and directives are reflected at runtime with accurate maps.
-- **Generated CSS via placeholders**: Virtual CSS modules carry layer/hash placeholders that flow through Rspack's native CSS pipeline and are replaced with the real generated CSS during `processAssets`. The hash placeholder invalidates the chunk so watch mode re-emits changed CSS.
+- **Generated CSS as module source**: A pre-loader supplies CSS from the compiler's UnoCSS context. After token extraction, `finishModules` rebuilds modules whose generated CSS changed. Rspack sees the final styles before calculating CSS hashes, including the `css.c` entries in its HMR manifest. Content updates do not write virtual files or schedule a second watch compilation.
 - **Dynamic layer registration**: Any static `uno:<layer>.css` request is registered as a virtual module on first sight, so layers beyond the common set work without manual configuration.
 - **Optional Lightning CSS**: Set `lightningcss: true` (or pass loader options) to route the fallback CSS rule through `builtin:lightningcss-loader`.
 
 ### Current Limitations
 
+- Native `.mjs` and `.cjs` UnoCSS configs can remain cached by the upstream `@unocss/config` / Jiti loader after edits. Use `uno.config.ts` / `unocss.config.ts` for live config reloads, or restart the dev server after editing a native JavaScript config.
+
 - Layer virtual modules must still be imported with static string literals. Fully dynamic specifiers such as ``import(`uno:${name}.css`)`` whose layer name is only known at runtime cannot be resolved by any static bundler.
 - PostCSS is intentionally not part of the default path. Native CSS, the Lightning CSS minimizer, and the optional `lightningcss` loader cover common cases. Users who require PostCSS-specific behavior should configure `postcss-loader` explicitly in their Rspack CSS pipeline.
+
+## Requirements and Migration
+
+- Rspack **2.2.6+ within 2.x** (`@rspack/core: ^2.2.6`). Rspack 1.x is no longer supported.
+- Node.js **22.12+** for consumers. Workspace development requires **22.18+, 24.11+, or 26+** to run the current build tools; CI uses Node.js 24.
+- UnoCSS packages are aligned at **66.10.5**.
+
+Remove `experiments: { css: true }` from Rspack configuration. Native CSS is configured through `module.rules`; the plugin still injects a fallback `css/auto` rule by default. Rspack's [v2 migration guide](https://rspack.rs/guide/migration/rspack_1.x) documents this change.
+
+Generated UnoCSS now passes through the CSS loader chain before native parsing. `lightningcss` and explicitly configured CSS loaders therefore process the generated rules, including prefixes, imports, and URLs. Relative CSS references resolve from the virtual CSS module directory returned by `getVirtualPath(root)`.
+
+Rspack 2.2's [CSS HMR optimization](https://rspack.rs/blog/announcing-2-2#better-hmr) compares CSS module content before assets are emitted. The plugin supplies generated CSS before that comparison so class changes refresh styles on the first rebuild. CSS-only entries such as `entry: "uno.css"` also work with inline content or a safelist and emit a stylesheet without a JavaScript bundle.
 
 ## Installation
 
@@ -121,9 +135,6 @@ import { UnoCSSRspackNativePlugin } from "rspack-unocss-plugin";
 export default defineConfig({
   entry: {
     index: "./src/main.ts",
-  },
-  experiments: {
-    css: true,
   },
   module: {
     rules: [
@@ -275,9 +286,6 @@ If `autoCssRule` is disabled, make sure generated virtual CSS can still be proce
 
 ```ts
 export default defineConfig({
-  experiments: {
-    css: true,
-  },
   module: {
     rules: [
       {
@@ -421,6 +429,8 @@ This repository includes a benchmark workspace that compares this plugin with th
 
 ### Rspack UnoCSS Plugin Benchmark
 
+These historical measurements predate the Rspack 2.2 migration. Run `pnpm benchmark:ci` for results with the current dependencies.
+
 - Vue files: 20000
 - Runs: 3
 
@@ -456,6 +466,8 @@ Benchmark results should be interpreted as end-to-end Rspack build numbers. Vue 
 
 ## Development
 
+The workspace uses pnpm 10.34.5 through the root `packageManager` field. Node.js types track the Node.js 24 CI runtime.
+
 ### Repository Layout
 
 ```text
@@ -470,7 +482,9 @@ Benchmark results should be interpreted as end-to-end Rspack build numbers. Vue 
 
 ```bash
 pnpm build
+pnpm typecheck
 pnpm test
+pnpm examples:build
 pnpm example:build
 pnpm example:dev
 pnpm benchmark:ci
@@ -489,7 +503,7 @@ pnpm --filter rspack-unocss-plugin test
 pnpm test
 ```
 
-The current test suite covers virtual CSS ID matching, layer/hash placeholders, transformer source rewriting, the source filter, and per-module token extraction.
+`pnpm test` runs unit tests, builds the package, and exercises the published ESM plugin and loader with real Rspack compilations. Integration tests cover layer deduplication, transformer output, filesystem and inline content, CSS-only entries, Lightning CSS, config-driven JavaScript changes, and CSS HMR with the default watcher, native watcher, and experimental new cache.
 
 ## Design Notes
 
@@ -526,6 +540,10 @@ Rspack lets individual loaders opt into worker-thread execution via the per-load
 
 This is scoped to the UnoCSS loader only. Other loaders in your config (for example `builtin:swc-loader` or `rspack-vue-loader`) can still set `parallel: true` independently; doing so does not affect UnoCSS extraction.
 
+### Loader and Module Caching
+
+The plugin sets `use.cache: false` for its loader because a per-loader cache hit would skip updates to the compiler's token and CSS state. Ordinary source modules still use Rspack's module cache and UnoCSS's token cache. Generated virtual CSS modules call `cacheable(false)` because their content depends on the compilation's token union; this allows Rspack's incremental code generation to observe updated styles. Other loaders can enable Rspack's per-loader cache independently.
+
 ### Performance Expectations
 
 The plugin can reduce overhead caused by webpack compatibility behavior and provide a cleaner Rspack-native path. However, in full application builds the total runtime includes many shared costs outside UnoCSS. Benchmarks should therefore focus on stability, parity, and regression detection rather than assuming large end-to-end speedups in every project.
@@ -534,8 +552,8 @@ In watch mode the plugin caches the generated CSS keyed by the union of extracte
 
 ## Roadmap
 
-- Expand integration tests with real Rspack compilation fixtures.
-- Add broader coverage for Vue scoped styles, content filesystem, inline content, and layer outputs.
+- Expand integration coverage for additional frameworks and CSS dependency resolution.
+- Add broader coverage for Vue scoped styles and filesystem content discovery.
 - Explore resolver-hook based virtual module resolution as an alternative to replacement-plugin based request mapping.
 
 ## Contributing

@@ -7,23 +7,25 @@ packages:
 
 catalog:
   # Rspack
-  "@rspack/cli": ^2.1.1
-  "@rspack/core": ^2.1.1
-  "@rspack/dev-server": ^2.1.0
+  "@rspack/cli": ^2.2.6
+  "@rspack/core": ^2.2.6
+  "@rspack/dev-server": ^2.2.1
 
   # UnoCSS
-  unocss: 66.7.0
-  "@unocss/preset-wind4": 66.7.0
+  unocss: 66.10.5
+  "@unocss/config": 66.10.5
+  "@unocss/preset-wind4": 66.10.5
+  "@unocss/webpack": 66.10.5
 
   # Vue
-  vue: ^3.5.34
-  rspack-vue-loader: ^17.5.1
+  vue: ^3.5.43
+  rspack-vue-loader: ^17.7.0
 
   # Build & Type
-  typescript: ^6.0.3
-  "@types/node": ^24.10.1
-  tsdown: ^0.22.2
-  vitest: ^4.1.8
+  typescript: ^7.0.2
+  "@types/node": ^24.13.6
+  tsdown: ^0.23.0
+  vitest: ^5.0.1
 
   # Misc
   "@vicons/material": ^0.13.0

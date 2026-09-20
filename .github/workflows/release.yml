@@ -20,8 +20,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
-        with:
-          version: 10.12.4
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -32,11 +30,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Typecheck
+        run: pnpm typecheck
+
       - name: Test
         run: pnpm test
 
-      - name: Build
-        run: pnpm build
+      - name: Build examples
+        run: pnpm examples:build
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -53,9 +54,9 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-      version: ${{ steps.release.outputs.version }}
+      release_created: ${{ steps.release.outputs['packages/rspack-unocss-plugin--release_created'] }}
+      tag_name: ${{ steps.release.outputs['packages/rspack-unocss-plugin--tag_name'] }}
+      version: ${{ steps.release.outputs['packages/rspack-unocss-plugin--version'] }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -87,8 +88,6 @@ jobs:
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
-        with:
-          version: 10.12.4
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -116,8 +115,7 @@ jobs:
         with:
           tag_name: ${{ needs.release.outputs.tag_name }}
           files: |
-            packages/rspack-unocss-plugin/dist/index.mjs
-            packages/rspack-unocss-plugin/dist/loader.mjs
+            packages/rspack-unocss-plugin/dist/*
           fail_on_unmatched_files: false
 
       - name: Show release info

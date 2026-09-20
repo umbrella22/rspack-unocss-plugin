@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.4.0](https://github.com/umbrella22/rspack-unocss-plugin/compare/v0.3.0...v0.4.0) (2026-09-20)
+
+### Breaking Changes
+
+* Require Rspack `^2.2.6` and Node.js `>=22.12.0`; Rspack 1.x is no longer supported.
+* Remove the obsolete `experiments.css` option from examples and migration guidance. Configure native CSS through module rules.
+* Process generated UnoCSS through the CSS loader chain before native parsing. Relative CSS imports and asset URLs resolve from the virtual CSS module directory returned by `getVirtualPath(root)`.
+
+### Bug Fixes and Improvements
+
+* Generate CSS in `finishModules` and rebuild changed CSS modules with Rspack's public `compilation.rebuildModule` API, fixing CSS HMR updates with Rspack 2.2.
+* Preserve native CSS hashing, Lightning CSS processing, imports, asset URLs, CSS-only entries, and CSS side effects in applications using `sideEffects: false`.
+* Avoid extra watch compilations for content updates and invalidate transformed source modules when a watched UnoCSS config changes.
+* Add nine real Rspack integration tests covering compilation, HMR, config reloads, cache behavior, layers, transformers, and native CSS processing.
+
+### Dependencies and Tooling
+
+* Update Rspack to 2.2.6, UnoCSS to 66.10.5, Vue to 3.5.43, and Vize to 0.424.10.
+* Update TypeScript to 7.0.2, Vitest to 5.0.1, tsdown to 0.23.0, magic-string to 1.4.1, and pnpm to 10.34.5.
+* Run type checking, unit and integration tests, and both example builds in CI and release verification.
+* Fix release-please output names for the workspace package and attach all generated modules and declarations to GitHub Releases.
+
+### Known Limitation
+
+* Native `.mjs` and `.cjs` UnoCSS configs can remain cached by the upstream config loader after edits. Use a TypeScript config for live reloads, or restart the dev server after changing a native JavaScript config.
+
 ## [0.3.0](https://github.com/umbrella22/rspack-unocss-plugin/compare/v0.2.0...v0.3.0) (2026-06-29)
 
 

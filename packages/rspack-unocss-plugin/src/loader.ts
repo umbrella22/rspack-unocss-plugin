@@ -1,9 +1,9 @@
 import type { LoaderContext } from "@rspack/core";
 import { getRegisteredContext } from "./registry.js";
-import { isVirtualUnoPath } from "./virtual.js";
 
 export interface UnoLoaderOptions {
   unoId: string;
+  watch?: boolean;
 }
 
 /**
@@ -19,15 +19,26 @@ export default function unoLoader(
   map?: Parameters<LoaderContext["callback"]>[2],
 ) {
   const callback = this.async();
-  const { unoId } = this.getOptions();
-  const context = getRegisteredContext(unoId);
+  const { unoId, watch = true } = this.getOptions();
+  const registered = getRegisteredContext(unoId);
+  const context = registered?.context;
   const resourcePath = this.resourcePath;
 
-  // Skip sub-requests (e.g. `?vue&type=style`), the plugin's own virtual CSS,
-  // and anything the source filter rejects — these are never extracted.
+  // Generated CSS is supplied before the user's CSS loaders and native parser.
+  // The first pass can be empty; finishModules rebuilds this module after all
+  // source tokens are available, before Rspack computes CSS hashes and HMR.
+  if (registered?.virtualCss.has(resourcePath)) {
+    // This source depends on the compilation's token union, not on the empty
+    // virtual file. Rebuild it each compilation so incremental code generation
+    // cannot reuse CSS from the previous compilation.
+    this.cacheable(false);
+    callback(null, registered.virtualCss.get(resourcePath) ?? "");
+    return;
+  }
+
+  // Skip sub-requests (e.g. `?vue&type=style`) and rejected source files.
   if (
     this.resourceQuery ||
-    isVirtualUnoPath(resourcePath) ||
     (context ? !context.shouldExtract(resourcePath) : false)
   ) {
     callback(null, source, map);
@@ -55,6 +66,11 @@ export default function unoLoader(
   context
     .transformModule(source, resourcePath)
     .then((result) => {
+      // A config edit can change transformed JavaScript as well as CSS. Let
+      // Rspack invalidate the source module so the updated code is emitted.
+      if (watch) {
+        for (const file of context.configFiles) this.addDependency(file);
+      }
       callback(null, result.code, (result.map as typeof map) ?? map);
     })
     .catch((error: Error) => callback(error));

@@ -6,7 +6,12 @@ import type { UnoCSSNativeContext } from "./context.js";
  * sides import this module and resolve the same singleton map keyed by a unique
  * per-plugin id.
  */
-const contexts = new Map<string, UnoCSSNativeContext>();
+interface RegisteredContext {
+  context: UnoCSSNativeContext;
+  virtualCss: Map<string, string>;
+}
+
+const contexts = new Map<string, RegisteredContext>();
 
 let nextId = 0;
 
@@ -15,8 +20,12 @@ export function createContextId() {
   return `rspack-unocss-${process.pid}-${nextId}`;
 }
 
-export function registerContext(id: string, context: UnoCSSNativeContext) {
-  contexts.set(id, context);
+export function registerContext(
+  id: string,
+  context: UnoCSSNativeContext,
+  virtualCss: Map<string, string>,
+) {
+  contexts.set(id, { context, virtualCss });
 }
 
 export function getRegisteredContext(id: string) {
