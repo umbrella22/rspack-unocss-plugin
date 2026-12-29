@@ -20,18 +20,24 @@ export default function unoLoader(
 ) {
   const callback = this.async();
   const { unoId, watch = true } = this.getOptions();
-  const registered = getRegisteredContext(unoId);
-  const context = registered?.context;
+  const registered = getRegisteredContext(this._compiler, unoId);
+  const { context, persist } = registered ?? {};
   const resourcePath = this.resourcePath;
 
   // Generated CSS is supplied before the user's CSS loaders and native parser.
-  // The first pass can be empty; finishModules rebuilds this module after all
+  // The first pass can be empty; finishMake rebuilds this module after all
   // source tokens are available, before Rspack computes CSS hashes and HMR.
   if (registered?.virtualCss.has(resourcePath)) {
-    // This source depends on the compilation's token union, not on the empty
-    // virtual file. Rebuild it each compilation so incremental code generation
-    // cannot reuse CSS from the previous compilation.
-    this.cacheable(false);
+    if (registered.generationKey) {
+      // Only the loader can commit custom buildInfo fields to Rspack. Keep
+      // the fingerprint with the module produced from this exact source.
+      this._module.buildInfo[unoId] = registered.generationKey;
+      for (const file of registered.context.configFiles)
+        this.addDependency(file);
+    } else {
+      // Initial placeholders and watch builds depend on the live token union.
+      this.cacheable(false);
+    }
     callback(null, registered.virtualCss.get(resourcePath) ?? "");
     return;
   }
@@ -48,7 +54,7 @@ export default function unoLoader(
   // A missing context for a file we would otherwise extract means this loader is
   // running outside the plugin's process/realm — almost always because it was
   // scheduled into a worker thread via Rspack's `parallel` loader option, where
-  // the in-process registry singleton is a fresh empty map. Warn loudly instead
+  // the loader cannot access the original compiler. Warn loudly instead
   // of silently dropping the file's classes from the generated CSS.
   if (!context) {
     this.emitWarning(
@@ -66,10 +72,20 @@ export default function unoLoader(
   context
     .transformModule(source, resourcePath)
     .then((result) => {
-      // A config edit can change transformed JavaScript as well as CSS. Let
-      // Rspack invalidate the source module so the updated code is emitted.
-      if (watch) {
+      if (persist) {
+        // A module cache hit skips the entire loader chain. Preserve both
+        // extracted classes and tokens added directly by transformers.
+        this._module.buildInfo[unoId] = [...result.tokens];
+      }
+      // Config edits can change the emitted JS as well as the token set,
+      // including across separate production builds with watching disabled.
+      if (watch || persist) {
         for (const file of context.configFiles) this.addDependency(file);
+      }
+      // A non-watch build can seed a later watch session's module cache.
+      if (watch && (persist || this._compiler.watchMode)) {
+        for (const file of context.missingConfigFiles)
+          this.addMissingDependency(file);
       }
       callback(null, result.code, (result.map as typeof map) ?? map);
     })

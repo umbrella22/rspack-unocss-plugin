@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.5.0](https://github.com/umbrella22/rspack-unocss-plugin/compare/v0.4.0...v0.5.0) (2026-12-29)
+
+### Features
+
+* Add `generateCacheKey` to reuse generated CSS across production builds with Rspack's persistent cache. This is opt-in. Change the key when untracked inputs such as inline rules or environment variables change.
+* Report how many modules were restored and whether CSS generation was skipped on a disk cache hit with `UNOCSS_RSPACK_PROFILE=json`.
+
+### Bug Fixes
+
+* Restore UnoCSS tokens from cached modules, including classes added by transformers. Keep styles in sync when modules leave or re-enter the graph.
+* Invalidate cached source modules when the config path, declared config dependencies, or extraction filters change. Handle config creation, removal, and replacement in watch mode.
+* Rebuild virtual styles in `finishMake` for Rspack 2.3 compatibility. Use the host compiler's Rspack instance so linked installations can resolve virtual styles and custom layers.
+* Keep classes from imports with resource fragments and stabilize CSS output across cold and warm builds.
+
+### Upgrade Notes
+
+* Existing persistent caches rebuild once to store token metadata. No manual cleanup is required.
+* Watch mode, development builds, and Rspack 2.2's experimental filesystem cache continue to generate CSS without cross-process CSS reuse. The Rspack and Node.js version requirements are unchanged.
+
 ## [0.4.0](https://github.com/umbrella22/rspack-unocss-plugin/compare/v0.3.0...v0.4.0) (2026-09-20)
 
 ### Breaking Changes

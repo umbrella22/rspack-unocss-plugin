@@ -19,9 +19,9 @@ async function project(files) {
   return root;
 }
 
-function createCompiler(root, options = {}, config = {}) {
+function createCompiler(root, options = {}, config = {}, host = rspack) {
   let assets;
-  const compiler = rspack({
+  const compiler = host({
     context: root,
     mode: "development",
     devtool: false,
@@ -78,8 +78,8 @@ async function close(compiler) {
   );
 }
 
-async function build(root, options, config) {
-  const instance = createCompiler(root, options, config);
+async function build(root, options, config, host) {
+  const instance = createCompiler(root, options, config, host);
   try {
     const stats = await new Promise((resolve, reject) => {
       instance.compiler.run((error, stats) =>
@@ -136,6 +136,319 @@ test("production compilation resolves aliases, custom layers and transformed tok
   assert.equal(output.match(/font-weight:700/g)?.length, 1);
   assert.doesNotMatch(output, /#unocss-/);
   assert.match(Object.values(assets).join("\n"), /group:red group:blue/);
+});
+
+test("a separate host Rspack instance owns both static and dynamic virtual files", async (t) => {
+  const { rspack: host } = await import(
+    import.meta.resolve("@rspack/core") + "?host"
+  );
+  assert.notEqual(
+    host.experiments.VirtualModulesPlugin,
+    rspack.experiments.VirtualModulesPlugin,
+  );
+  const root = await project({
+    "main.js":
+      'import "uno.css"; import "uno:brand.css"; import "./child.js#fragment";',
+    "child.js": 'console.log("red fancy");',
+  });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const options = {
+    configOrPath: {
+      presets: [],
+      rules: [
+        ["red", { color: "red" }],
+        ["fancy", { display: "flex" }, { layer: "brand" }],
+      ],
+    },
+  };
+  const config = { cache: { type: "persistent" } };
+  const cold = css(await build(root, options, config, host));
+  assert.match(cold, /color:\s*red/);
+  assert.match(cold, /display:\s*flex/);
+  assert.equal(css(await build(root, options, config, host)), cold);
+});
+
+// Rspack 2.2 maps persistent to filesystem under experiments.newCache.
+for (const experiments of [{}, { newCache: true }]) {
+  test(`persistent cache restores tokens across compilers: ${JSON.stringify(experiments)}`, async (t) => {
+    const root = await project({
+      "main.js": 'import "uno.css"; import "./child.js"; console.log("red");',
+      "child.js": 'console.log("marker");',
+    });
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const calls = [];
+    const options = {
+      watch: false,
+      configOrPath: {
+        presets: [],
+        rules: [
+          ["red", { color: "red" }],
+          ["blue", { color: "blue" }],
+          ["inferred", { display: "flex" }],
+        ],
+        transformers: [
+          {
+            name: "infer-class",
+            transform(code, id, ctx) {
+              calls.push(path.basename(id));
+              if (code.toString().includes("marker"))
+                ctx.tokens.add("inferred");
+            },
+          },
+        ],
+      },
+    };
+    const config = {
+      mode: "production",
+      experiments,
+      cache: { type: "persistent", version: "app-1" },
+    };
+    const cold = await build(root, options, config);
+    assert.match(css(cold), /color:red/);
+    assert.match(css(cold), /display:flex/);
+    assert.deepEqual(calls.splice(0).sort(), ["child.js", "main.js"]);
+
+    const warm = await build(root, options, config);
+    assert.deepEqual(calls, [], "a cache hit must skip the source loaders");
+    assert.equal(css(warm), css(cold));
+    assert.deepEqual(Object.keys(warm).sort(), Object.keys(cold).sort());
+
+    await writeFile(
+      path.join(root, "main.js"),
+      'import "uno.css"; import "./child.js"; console.log("blue");',
+    );
+    const partial = await build(root, options, config);
+    assert.deepEqual(calls.splice(0), ["main.js"]);
+    assert.match(css(partial), /color:(blue|#00f)/);
+    assert.doesNotMatch(css(partial), /color:red/);
+    assert.match(css(partial), /display:flex/);
+
+    await writeFile(
+      path.join(root, "main.js"),
+      'import "uno.css"; console.log("blue");',
+    );
+    const removed = await build(root, options, config);
+    assert.doesNotMatch(css(removed), /display:flex/);
+    assert.match(css(removed), /color:(blue|#00f)/);
+    assert.deepEqual(calls.splice(0), ["main.js"]);
+
+    // The plugin's token schema must not override the application cache version.
+    const refreshed = await build(root, options, {
+      ...config,
+      cache: { type: "persistent", version: "app-2" },
+    });
+    assert.deepEqual(calls, ["main.js"]);
+    assert.equal(css(refreshed), css(removed));
+  });
+}
+
+test("changing filters and switching config files invalidates the cached module graph", async (t) => {
+  const root = await project({
+    "main.js": 'import "uno.css"; import "./child.js";',
+    "child.js": 'console.log("TOKEN");',
+    "red.ts": configSource("red"),
+    "blue.ts": configSource("blue"),
+  });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = { cache: { type: "persistent" } };
+  const options = { configOrPath: "./red.ts", include: [/^missing\.js$/] };
+  assert.doesNotMatch(css(await build(root, options, config)), /color:/);
+  options.include = [/^child\.js$/];
+  const red = await build(root, options, config);
+  assert.match(red["main.js"], /console.log\("red"\)/);
+  assert.match(css(red), /color:\s*red/);
+  options.configOrPath = "./blue.ts";
+  const blue = await build(root, options, config);
+  assert.match(blue["main.js"], /console.log\("blue"\)/);
+  assert.match(css(blue), /color:\s*blue/);
+  assert.doesNotMatch(css(blue), /color:\s*red/);
+});
+
+test("a newly discovered UnoCSS config invalidates earlier source modules", async (t) => {
+  const root = await project({
+    "main.js": 'import "uno.css"; console.log("TOKEN");',
+    "uno.config.ts": configSource("red"),
+  });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const options = { configOrPath: undefined, watch: false };
+  const config = { cache: { type: "persistent" } };
+  const before = await build(root, options, config);
+  assert.match(before["main.js"], /console.log\("red"\)/);
+  await writeFile(path.join(root, "unocss.config.ts"), configSource("blue"));
+  const after = await build(root, options, config);
+  assert.match(after["main.js"], /console.log\("blue"\)/);
+  assert.match(css(after), /color:\s*blue/);
+});
+
+for (const experiments of [{}, { newCache: true }]) {
+  test(`production CSS cache handles hits, replacements and empty CSS: ${JSON.stringify(experiments)}`, async (t) => {
+    const root = await project({
+      "main.js": 'import "uno.css"; console.log("red");',
+    });
+    t.after(() => rm(root, { recursive: true, force: true }));
+    let calls = 0;
+    let color = "red";
+    const options = {
+      generateCacheKey: "theme-v1",
+      configOrPath: {
+        presets: [],
+        rules: [
+          [/^red$/, () => ({ color })],
+          ["grid", { display: "grid" }],
+        ],
+        preflights: [
+          {
+            getCSS() {
+              calls++;
+              return "";
+            },
+          },
+        ],
+      },
+    };
+    const config = {
+      mode: "production",
+      cache: { type: "persistent" },
+      experiments,
+    };
+    const run = () => build(root, options, config);
+    const cold = await run();
+    assert.match(css(cold), /color:red/);
+    assert.equal(calls, 1);
+    const warm = await run();
+    assert.deepEqual(warm, cold);
+    // Rspack 2.2's experimental filesystem backend cannot safely cache CSS.
+    const fallback =
+      experiments.newCache && rspack.rspackVersion.startsWith("2.2.");
+    assert.equal(calls, fallback ? 2 : 1);
+    color = "green";
+    options.generateCacheKey = "theme-v2";
+    assert.match(css(await run()), /color:green/);
+    await writeFile(
+      path.join(root, "main.js"),
+      'import "uno.css"; console.log("grid");',
+    );
+    const replaced = await run();
+    assert.match(css(replaced), /display:grid/);
+    assert.doesNotMatch(css(replaced), /color:/);
+    assert.deepEqual(await run(), replaced);
+    await writeFile(path.join(root, "main.js"), 'import "uno.css";');
+    const empty = await run();
+    assert.doesNotMatch(css(empty), /color:|display:/);
+    assert.deepEqual(await run(), empty);
+  });
+}
+
+test("generated CSS caching is opt-in and respects dynamic config when disabled", async (t) => {
+  const root = await project({ "main.js": 'import "uno.css";' });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let color = "red";
+  const options = {
+    generateCacheKey: "initial",
+    configOrPath: {
+      presets: [],
+      preflights: [{ getCSS: () => `.dynamic { color: ${color} }` }],
+    },
+  };
+  const config = { mode: "production", cache: { type: "persistent" } };
+  const run = async () => css(await build(root, options, config));
+  assert.match(await run(), /color:red/);
+  delete options.generateCacheKey;
+  color = "green";
+  assert.match(await run(), /color:green/);
+  color = "orange";
+  assert.match(await run(), /color:orange/);
+});
+
+test("a config dependency invalidates generated CSS even when tokens stay identical", async (t) => {
+  const root = await project({ "theme.txt": "red" });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let color = "red";
+  let calls = 0;
+  const options = {
+    generateCacheKey: "theme",
+    watch: false,
+    configOrPath: {
+      presets: [],
+      configDeps: ["theme.txt"],
+      preflights: [
+        {
+          getCSS() {
+            calls++;
+            return `.theme { color: ${color} }`;
+          },
+        },
+      ],
+    },
+  };
+  const config = {
+    mode: "production",
+    entry: "uno.css",
+    cache: { type: "persistent" },
+  };
+  const run = () => build(root, options, config);
+  const cold = await run();
+  assert.match(css(cold), /color:red/);
+  assert.deepEqual(await run(), cold);
+  assert.equal(calls, 1);
+  color = "green";
+  await writeFile(path.join(root, "theme.txt"), color);
+  assert.match(css(await run()), /color:green/);
+  assert.equal(calls, 2);
+});
+
+test("CSS cache follows external tokens and separate layer imports", async (t) => {
+  const root = await project({
+    "main.js": 'import "uno.css"; import "uno:utilities.css";',
+    "content.html": '<div class="grid">',
+  });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let calls = 0;
+  const options = {
+    generateCacheKey: "layers",
+    configOrPath: {
+      presets: [],
+      content: { filesystem: ["content.html"] },
+      // Keep the module token union independent of JavaScript imports.
+      extractors: [
+        {
+          name: "html-only",
+          extract: ({ code, id }) =>
+            id?.endsWith(".html")
+              ? [code.includes("grid") ? "grid" : "flex"]
+              : [],
+        },
+      ],
+      extractorDefault: false,
+      rules: [
+        ["grid", { display: "grid" }, { layer: "utilities" }],
+        ["flex", { display: "flex" }, { layer: "utilities" }],
+      ],
+      preflights: [
+        {
+          getCSS() {
+            calls++;
+            return ".base { color: red }";
+          },
+        },
+      ],
+    },
+  };
+  const config = { mode: "production", cache: { type: "persistent" } };
+  const run = () => build(root, options, config);
+  const split = await run();
+  assert.equal(css(split).match(/display:grid/g)?.length, 1);
+  assert.deepEqual(await run(), split);
+  assert.equal(calls, 1);
+  await writeFile(path.join(root, "main.js"), 'import "uno.css";');
+  assert.equal(css(await run()).match(/display:grid/g)?.length, 1);
+  assert.equal(calls, 2);
+  await writeFile(path.join(root, "content.html"), '<div class="flex">');
+  const updated = await run();
+  assert.match(css(updated), /display:flex/);
+  assert.doesNotMatch(css(updated), /display:grid/);
+  assert.deepEqual(await run(), updated);
+  assert.equal(calls, 3);
 });
 
 test("Rspack CSS-only entries emit UnoCSS without a JavaScript bundle", async (t) => {
@@ -335,6 +648,52 @@ for (const experiments of [{}, { nativeWatcher: true }, { newCache: true }]) {
   );
 }
 
+test(
+  "HMR evicts restored tokens after a cached module leaves the graph",
+  { timeout: 20000 },
+  async (t) => {
+    const root = await project({
+      "main.js": 'import "uno:brand.css"; import "./child.js";',
+      "child.js": 'console.log("brand");',
+    });
+    const calls = [];
+    const options = {
+      configOrPath: {
+        presets: [],
+        rules: [["brand", { color: "red" }, { layer: "brand" }]],
+        transformers: [
+          {
+            name: "record",
+            transform(_code, id) {
+              calls.push(id);
+            },
+          },
+        ],
+      },
+    };
+    const cache = { type: "persistent" };
+    await build(root, options, {
+      cache,
+      plugins: [new rspack.HotModuleReplacementPlugin()],
+    });
+    calls.length = 0;
+    const next = watchProject(t, root, options, { cache });
+    assert.match(css((await next()).assets), /color:\s*red/);
+    assert.deepEqual(calls, []);
+    await writeFile(path.join(root, "main.js"), 'import "uno:brand.css";');
+    const changed = await next();
+    assert.doesNotMatch(css(changed.assets), /color:\s*red/);
+    assert.ok(hotUpdate(changed.assets).css?.c?.length);
+    await writeFile(
+      path.join(root, "main.js"),
+      'import "uno:brand.css"; import "./child.js";',
+    );
+    const restored = await next();
+    assert.match(css(restored.assets), /color:\s*red/);
+    assert.ok(hotUpdate(restored.assets).css?.c?.length);
+  },
+);
+
 function configSource(color) {
   return `export default {
     presets: [],
@@ -345,6 +704,60 @@ function configSource(color) {
     }]
   };`;
 }
+
+test("persistent cache invalidates transformed JS and tokens on config edits with watch disabled", async (t) => {
+  const root = await project({
+    "main.js": 'import "uno.css"; console.log("TOKEN");',
+    "uno.config.ts": configSource("red"),
+  });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const options = {
+    configOrPath: path.join(root, "uno.config.ts"),
+    watch: false,
+  };
+  const config = { cache: { type: "persistent" } };
+  const initial = await build(root, options, config);
+  assert.match(css(initial), /color:\s*red/);
+  assert.match(initial["main.js"], /console.log\("red"\)/);
+  await writeFile(options.configOrPath, configSource("blue"));
+  const changed = await build(root, options, config);
+  assert.match(css(changed), /color:\s*blue/);
+  assert.match(changed["main.js"], /console.log\("blue"\)/);
+});
+
+test(
+  "watch discovers, removes and restores a higher-priority config after a disk hit",
+  { timeout: 20000 },
+  async (t) => {
+    const root = await project({
+      "main.js": 'import "uno.css"; console.log("TOKEN");',
+      "uno.config.ts": configSource("red"),
+    });
+    const file = path.join(root, "unocss.config.ts");
+    const options = { configOrPath: undefined };
+    const cache = { type: "persistent" };
+    await build(root, options, {
+      cache,
+      plugins: [new rspack.HotModuleReplacementPlugin()],
+    });
+    const next = watchProject(t, root, options, { cache });
+    assert.match(css((await next()).assets), /color:\s*red/);
+    await writeFile(file, configSource("green"));
+    const higher = await next();
+    assert.match(css(higher.assets), /color:\s*green/);
+    assert.match(higher.assets["main.js"], /console.log\("green"\)/);
+    await rm(file);
+    const removed = await next();
+    assert.doesNotMatch(css(removed.assets), /color:\s*green/);
+    assert.match(css(removed.assets), /color:\s*red/);
+    assert.match(removed.assets["main.js"], /console.log\("red"\)/);
+    await writeFile(file, configSource("blue"));
+    const added = await next();
+    assert.match(css(added.assets), /color:\s*blue/);
+    assert.match(added.assets["main.js"], /console.log\("blue"\)/);
+    assert.ok(hotUpdate(added.assets).css?.c?.length);
+  },
+);
 
 test(
   "config edits invalidate transformed JavaScript and CSS",

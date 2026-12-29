@@ -20,21 +20,32 @@ export interface GeneratedCss {
   getLayers(includes?: string[], excludes?: string[]): string;
 }
 
+interface ModuleTransformResult extends TransformResult {
+  tokens: ReadonlySet<string>;
+}
+
+interface GenerationInput {
+  tokens: string[];
+  hash: string;
+}
+
 export interface UnoCSSNativeContext {
   readonly uno: UnoGenerator;
   /** Resolves once the initial config load has finished. */
   readonly ready: Promise<void>;
   /** Resolved config file paths, registered as watch dependencies. */
   readonly configFiles: Set<string>;
+  /** Auto-discovery candidates whose creation can change the active config. */
+  readonly missingConfigFiles: Set<string>;
   /** Files matched by `content.filesystem`, registered as watch dependencies. */
   readonly filesystemFiles: Set<string>;
-  /** Ids of source modules that have contributed tokens. */
-  readonly moduleIds: Set<string>;
   /** Cumulative timings, populated only when profiling is enabled. */
   readonly profile: UnoProfile;
   reloadConfig(): Promise<void>;
   shouldExtract(file: string): boolean;
-  transformModule(code: string, id: string): Promise<TransformResult>;
+  transformModule(code: string, id: string): Promise<ModuleTransformResult>;
+  hasModule(id: string): boolean;
+  restoreModuleTokens(id: string, tokens: string[]): void;
   /** Drops a module's cached code and tokens (e.g. when its file is deleted). */
   removeModule(id: string): void;
   /**
@@ -52,7 +63,8 @@ export interface UnoCSSNativeContext {
    * would otherwise keep serving stale tokens until a config reload.
    */
   invalidateExternalContent(): void;
-  generate(): Promise<GeneratedCss>;
+  getGenerationInput(): GenerationInput;
+  generate(input?: GenerationInput): Promise<GeneratedCss>;
 }
 
 /**
@@ -68,6 +80,9 @@ export interface UnoProfile {
   generateMs: number;
   transformCount: number;
   extractCount: number;
+  restoredCount: number;
+  /** Builds that reused the virtual CSS modules from Rspack's disk cache. */
+  generateRestored: number;
   generateCount: number;
   /** Times `generate()` reused the cached result instead of re-running. */
   generateSkipped: number;
@@ -97,18 +112,13 @@ export function createUnoCSSNativeContext(
   // awaits `ready` before touching it.
   let uno!: UnoGenerator;
   let configFiles = new Set<string>();
+  const missingConfigFiles = new Set<string>();
   const sourceFilter = createSourceFilter(options);
   const filesystemFiles = new Set<string>();
-  // Per-module caches keep extraction fine-grained: only modules whose source
-  // actually changed are re-run by the loader, and tokens are recomputed as the
-  // union of every module's set, so removed classes do not linger. `removeModule`
-  // evicts both maps when a file leaves the graph so its tokens stop appearing.
-  // `moduleSources` keeps the loader-supplied (pre-transform) source so that a
-  // config reload can re-run the transformer pipeline against the original code
-  // — `moduleCode` alone only holds the post-transform output.
+  // The token map includes disk cache hits. Only modules that ran the loader
+  // have original source available for in-process config reloads.
   const moduleSources = new Map<string, string>();
-  const moduleCode = new Map<string, string>();
-  const moduleTokens = new Map<string, Set<string>>();
+  const moduleTokens = new Map<string, ReadonlySet<string> | string[]>();
   // Tokens extracted from `content.inline` / `content.filesystem`. Kept separate
   // from module tokens so a watch rebuild can refresh them without re-reading
   // every filesystem file on every compilation.
@@ -122,6 +132,8 @@ export function createUnoCSSNativeContext(
     generateMs: 0,
     transformCount: 0,
     extractCount: 0,
+    restoredCount: 0,
+    generateRestored: 0,
     generateCount: 0,
     generateSkipped: 0,
   };
@@ -129,32 +141,23 @@ export function createUnoCSSNativeContext(
   // Cache for `generate()`: a changed config bumps `configVersion`, and the
   // token-union hash captures every class that would feed the generator. When
   // both match the last run, the produced CSS is identical, so the cached
-  // result is reused and the (~24% of build time) generate pass is skipped.
+  // result is reused and the generate pass is skipped.
   let configVersion = 0;
   let lastGenerateKey: string | undefined;
   let lastGenerateResult: GeneratedCss | undefined;
 
   async function doReloadConfig() {
-    // Resolve config file paths before creating the generator. Generator
-    // creation is the step most likely to throw on a broken initial config
-    // (syntax error, missing preset, bad `configOrPath`). Resolving paths first
-    // guarantees they are registered as watch dependencies even on failure, so
-    // the user can fix the config and the watcher re-triggers a reload instead
-    // of the plugin getting permanently stuck with an empty `configFiles`.
-    const globConfigFiles = await resolveConfigFiles(options);
-    // Set config files from the glob immediately so they are registered as
-    // watch dependencies even if generator creation fails below (broken config,
-    // missing preset, etc.). The original design guarantees `configFiles` is
-    // populated before the potentially-throwing `createUnoGenerator` call so
-    // the watcher can retrigger a reload once the user fixes the config.
-    configFiles = globConfigFiles;
-    const { generator, sources } = await createUnoGenerator(options);
-    // Merge in config files discovered by @unocss/config's `loadConfig`, which
-    // walks up the directory tree and may find configs in a parent monorepo
-    // directory that the root-scoped glob would miss.
-    if (sources.length > 0) {
-      configFiles = new Set([...globConfigFiles, ...sources]);
+    // Record candidate files before parsing so a failed load can recover.
+    configFiles = await resolveConfigFiles(options);
+    missingConfigFiles.clear();
+    if (options.configOrPath === undefined && options.watch) {
+      for (const name of configNames) {
+        const file = path.join(options.root, name);
+        if (!configFiles.has(file)) missingConfigFiles.add(file);
+      }
     }
+    const { generator, sources } = await createUnoGenerator(options);
+    for (const file of sources) configFiles.add(file);
     // Bump the version AFTER swapping the generator. Bumping before risks
     // leaving a stale cache key if generator creation throws: `configVersion`
     // would be incremented but `uno` would still be the old generator, and the
@@ -169,10 +172,8 @@ export function createUnoCSSNativeContext(
     externalExtracted = false;
     // Re-run the full transformer pipeline against each module's original source
     // so transformer/rule changes take effect without a full graph rebuild.
-    // `moduleCode` only holds post-transform output, which is not re-transformable,
-    // so this relies on `moduleSources`. `transformModuleInner` is used instead of
-    // `transformModule` because the latter `await`s `ready` — the very promise this
-    // reload fulfils — which would otherwise deadlock.
+    // Rspack invalidates disk hits via the config dependencies of each module.
+    // Calling `transformModule` here would deadlock on this reload's `ready`.
     for (const id of [...moduleSources.keys()]) {
       await transformModuleInner(moduleSources.get(id)!, id);
     }
@@ -199,7 +200,7 @@ export function createUnoCSSNativeContext(
   async function transformModule(
     code: string,
     id: string,
-  ): Promise<TransformResult> {
+  ): Promise<ModuleTransformResult> {
     await readyPromise;
     return transformModuleInner(code, id);
   }
@@ -213,7 +214,7 @@ export function createUnoCSSNativeContext(
   async function transformModuleInner(
     code: string,
     id: string,
-  ): Promise<TransformResult> {
+  ): Promise<ModuleTransformResult> {
     const t0 = profile.enabled ? performance.now() : 0;
     // Fresh token set per transform, shared between the transformer context and
     // the extractor. Transformers may `add` classes they infer without writing
@@ -226,21 +227,24 @@ export function createUnoCSSNativeContext(
       profile.transformMs += performance.now() - t0;
       profile.transformCount += 1;
     }
-    moduleSources.set(id, code);
-    moduleCode.set(id, result.code);
-
     const e0 = profile.enabled ? performance.now() : 0;
-    moduleTokens.set(id, await extractTokens(uno, result.code, id, tokens));
+    await extractTokens(uno, result.code, id, tokens);
+    moduleSources.set(id, code);
+    moduleTokens.set(id, tokens);
     if (profile.enabled) {
       profile.extractMs += performance.now() - e0;
       profile.extractCount += 1;
     }
-    return result;
+    return { ...result, tokens };
+  }
+
+  function restoreModuleTokens(id: string, tokens: string[]) {
+    moduleTokens.set(id, tokens);
+    if (profile.enabled) profile.restoredCount += 1;
   }
 
   function removeModule(id: string) {
     moduleSources.delete(id);
-    moduleCode.delete(id);
     moduleTokens.delete(id);
   }
 
@@ -253,12 +257,8 @@ export function createUnoCSSNativeContext(
    * caches would grow without bound across a long watch session.
    */
   function evictModulesNotIn(current: Set<string>) {
-    for (const id of [...moduleCode.keys()]) {
-      if (!current.has(id)) {
-        moduleSources.delete(id);
-        moduleCode.delete(id);
-        moduleTokens.delete(id);
-      }
+    for (const id of moduleTokens.keys()) {
+      if (!current.has(id)) removeModule(id);
     }
   }
 
@@ -340,8 +340,7 @@ export function createUnoCSSNativeContext(
     externalExtracted = false;
   }
 
-  async function generate() {
-    await readyPromise;
+  function getGenerationInput(): GenerationInput {
     const tokens = new Set<string>();
     for (const set of moduleTokens.values()) {
       for (const token of set) tokens.add(token);
@@ -350,17 +349,25 @@ export function createUnoCSSNativeContext(
       for (const token of set) tokens.add(token);
     }
 
-    // Reuse the previous result when neither the config nor the token union
-    // changed: identical inputs to `uno.generate` yield identical CSS. Hashing a
-    // sorted token list costs ~1ms against a ~hundreds-of-ms generate pass.
-    const key = `${configVersion}:${hashTokens(tokens)}`;
+    // Cache hits can arrive in a different order from loader completions.
+    // Give UnoCSS the same order as the hash to keep CSS content hashes stable.
+    const sorted = [...tokens].sort();
+    return { tokens: sorted, hash: hashTokens(sorted) };
+  }
+
+  async function generate(input?: GenerationInput) {
+    await readyPromise;
+    const { tokens, hash } = input ?? getGenerationInput();
+    const key = `${configVersion}:${hash}`;
     if (key === lastGenerateKey && lastGenerateResult) {
       if (profile.enabled) profile.generateSkipped += 1;
       return lastGenerateResult;
     }
 
     const g0 = profile.enabled ? performance.now() : 0;
-    const result = await uno.generate(tokens, { minify: options.minify });
+    const result = await uno.generate(new Set(tokens), {
+      minify: options.minify,
+    });
     if (profile.enabled) {
       profile.generateMs += performance.now() - g0;
       profile.generateCount += 1;
@@ -386,10 +393,10 @@ export function createUnoCSSNativeContext(
     get configFiles() {
       return configFiles;
     },
+    missingConfigFiles,
     filesystemFiles,
-    get moduleIds() {
-      return new Set(moduleCode.keys());
-    },
+    hasModule: (id) => moduleTokens.has(id),
+    restoreModuleTokens,
     profile,
     reloadConfig,
     shouldExtract: sourceFilter,
@@ -398,6 +405,7 @@ export function createUnoCSSNativeContext(
     evictModulesNotIn,
     extractExternalContent,
     invalidateExternalContent,
+    getGenerationInput,
     generate,
   };
 }
@@ -422,8 +430,7 @@ async function extractTokens(
  * delimiter) can't be confused with two adjacent tokens — e.g. without the
  * prefix `"a\nb"` and `["a","b"]` would produce the same `join` and collide.
  */
-function hashTokens(tokens: Set<string>) {
-  const sorted = Array.from(tokens).sort();
+function hashTokens(sorted: string[]) {
   const fingerprint = sorted
     .map((token) => `${token.length}:${token}`)
     .join("");
@@ -441,15 +448,17 @@ async function createUnoGenerator(
     // pending Promise whose `.config` would be undefined.
     return {
       generator: await createGenerator(options.configOrPath, options.defaults),
-      sources: [],
+      sources: (options.configOrPath.configDeps ?? []).map((file) =>
+        path.resolve(options.root, file),
+      ),
     };
   }
 
   const result = await loadConfig(
     options.root,
-    options.configOrPath,
+    options.configOrPath && path.resolve(options.root, options.configOrPath),
     undefined,
-    options.defaults,
+    { ...options.defaults },
   );
   // `loadConfig` walks up the directory tree and may find config files in a
   // parent directory (common in monorepo setups). `result.sources` contains
@@ -461,26 +470,22 @@ async function createUnoGenerator(
   };
 }
 
+const configNames = ["unocss.config", "uno.config"].flatMap((name) =>
+  [".mts", ".cts", ".ts", ".mjs", ".cjs", ".js", ".json", ""].map(
+    (ext) => name + ext,
+  ),
+);
+
 async function resolveConfigFiles(
   options: ResolvedUnoCSSRspackNativePluginOptions,
 ) {
   if (typeof options.configOrPath === "string") {
     return new Set([path.resolve(options.root, options.configOrPath)]);
   }
+  if (options.configOrPath) return new Set<string>();
 
-  const matches = await fg(
-    [
-      "unocss.config.{js,mjs,cjs,ts,mts,cts}",
-      "uno.config.{js,mjs,cjs,ts,mts,cts}",
-    ],
-    {
-      cwd: options.root,
-      absolute: true,
-      onlyFiles: true,
-    },
-  );
-
-  return new Set(matches);
+  const matches = await fg(configNames, { cwd: options.root, onlyFiles: true });
+  return new Set(matches.map((name) => path.resolve(options.root, name)));
 }
 
 /**

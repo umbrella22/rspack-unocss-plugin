@@ -86,10 +86,10 @@ Benchmark results should be interpreted as end-to-end Rspack build numbers. Vue 
 
 | Module       | Status      | Core capabilities                                                                                                                            | Main files                                                                                         |
 | ------------ | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Plugin entry | Implemented | Rspack plugin class, option resolution, virtual module setup, request replacement, loader/CSS rule injection, `finishModules` generation and native CSS module rebuilds     | [`src/index.ts`](./packages/rspack-unocss-plugin/src/index.ts)                                     |
+| Plugin entry | Implemented | Rspack plugin class, option resolution, virtual module setup, request replacement, loader/CSS rule injection, `compiler.hooks.finishMake` generation and native CSS module rebuilds     | [`src/index.ts`](./packages/rspack-unocss-plugin/src/index.ts)                                     |
 | Context      | Implemented | UnoCSS generator creation, config loading, per-module token caches, inline/filesystem content extraction, CSS generation                     | [`src/context.ts`](./packages/rspack-unocss-plugin/src/context.ts)                                 |
 | Loader       | Implemented | Transforms source modules, extracts tokens, supplies virtual CSS, and skips query sub-requests                               | [`src/loader.ts`](./packages/rspack-unocss-plugin/src/loader.ts)                                   |
-| Registry     | Implemented | Connects the loader to the plugin's UnoCSS context via a per-plugin id                                                                       | [`src/registry.ts`](./packages/rspack-unocss-plugin/src/registry.ts)                               |
+| Registry     | Implemented | Connects each loader to its compiler and plugin instance                                                                       | [`src/registry.ts`](./packages/rspack-unocss-plugin/src/registry.ts)                               |
 | Virtual CSS  | Implemented | `uno.css`, `virtual:uno.css`, `uno:<layer>.css`, query-tolerant matching, deterministic paths and layer selection                       | [`src/virtual.ts`](./packages/rspack-unocss-plugin/src/virtual.ts)                                 |
 | Transformers | Implemented | Runs UnoCSS source transformers in `pre`, `default`, and `post` order, rewrites source, combines maps, supports `idFilter` and skip comments | [`src/transformers.ts`](./packages/rspack-unocss-plugin/src/transformers.ts)                       |
 | Options      | Implemented | Public plugin options and resolved internal options                                                                                          | [`src/types.ts`](./packages/rspack-unocss-plugin/src/types.ts)                                     |
@@ -109,7 +109,7 @@ Benchmark results should be interpreted as end-to-end Rspack build numbers. Vue 
 - **UnoCSS `content.filesystem`**: Includes filesystem patterns declared by UnoCSS config.
 - **UnoCSS `content.inline`**: Extracts tokens from inline content entries, including async content functions.
 - **Transformer pipeline**: Runs configured UnoCSS transformers in `pre`/`default`/`post` order, rewriting module source and forwarding combined source maps.
-- **CSS generation before sealing**: Generates styles in `finishModules` and uses `compilation.rebuildModule` to feed them through CSS loaders, native parsing, content hashing, and HMR in the same compilation.
+- **CSS generation before sealing**: Generates styles in `compiler.hooks.finishMake` and uses `compilation.rebuildModule` to feed them through CSS loaders, native parsing, content hashing, and HMR in the same compilation.
 - **Production minification**: Uses `uno.generate(tokens, { minify })` based on Rspack production mode.
 - **Watch dependencies**: Registers config files and `content.filesystem` files as compilation dependencies and reloads config on change when watch mode is enabled.
 
@@ -117,7 +117,7 @@ Benchmark results should be interpreted as end-to-end Rspack build numbers. Vue 
 
 - **Module-graph extraction**: Tokens are extracted by a Rspack loader as modules pass through the build graph, with per-module token caches. Watch rebuilds only re-run changed modules instead of rescanning the whole filesystem.
 - **Transformer source maps**: UnoCSS transformers now rewrite the actual module source and their source maps are combined and forwarded to Rspack, so variant groups and directives are reflected at runtime with accurate maps.
-- **Generated CSS as module source**: A pre-loader supplies CSS from the compiler's UnoCSS context. After token extraction, `finishModules` rebuilds modules whose generated CSS changed. Rspack sees the final styles before calculating CSS hashes, including the `css.c` entries in its HMR manifest. Content updates do not write virtual files or schedule a second watch compilation.
+- **Generated CSS as module source**: A pre-loader supplies CSS from the compiler's UnoCSS context. After token extraction, `compiler.hooks.finishMake` rebuilds modules whose generated CSS changed. Rspack sees the final styles before calculating CSS hashes, including the `css.c` entries in its HMR manifest. Content updates do not write virtual files or schedule a second watch compilation.
 - **Dynamic layer registration**: Any static `uno:<layer>.css` request is registered as a virtual module on first sight, so layers beyond the common set work without manual configuration.
 - **Optional Lightning CSS**: Set `lightningcss: true` (or pass loader options) to route the fallback CSS rule through `builtin:lightningcss-loader`.
 
@@ -254,6 +254,7 @@ export interface UnoCSSRspackNativePluginOptions {
   autoCssRule?: boolean;
   lightningcss?: boolean | LightningcssLoaderOptions;
   watch?: boolean;
+  generateCacheKey?: string;
 }
 ```
 
@@ -268,6 +269,7 @@ export interface UnoCSSRspackNativePluginOptions {
 | `autoCssRule`     | `true`                      | Injects a fallback Rspack native CSS rule if no CSS rule exists.       |
 | `lightningcss`    | `false`                     | Routes the fallback CSS rule through `builtin:lightningcss-loader`.    |
 | `watch`           | `true`                      | Registers config/filesystem dependencies and reloads config on change. |
+| `generateCacheKey` | Disabled                   | A nonempty string enables [reuse of generated CSS](#reusing-generated-css) in production builds with persistent caching. |
 
 ### Focused Extraction
 
@@ -506,7 +508,7 @@ pnpm --filter rspack-unocss-plugin test
 pnpm test
 ```
 
-`pnpm test` runs unit tests, builds the package, and exercises the published ESM plugin and loader with real Rspack compilations. Integration tests cover layer deduplication, transformer output, filesystem and inline content, CSS-only entries, Lightning CSS, config-driven JavaScript changes, and CSS HMR with the default watcher, native watcher, and experimental new cache.
+`pnpm test` runs unit tests, builds the package, and exercises the published ESM plugin and loader with real Rspack compilations. Integration tests cover layer deduplication, transformer output, filesystem and inline content, CSS-only entries, Lightning CSS, config-driven JavaScript changes, persistent cache hits across compilers, partial rebuilds and CSS HMR with the default watcher, native watcher and experimental new cache.
 
 ## Design Notes
 
@@ -545,7 +547,31 @@ This is scoped to the UnoCSS loader only. Other loaders in your config (for exam
 
 ### Loader and Module Caching
 
-The plugin sets `use.cache: false` for its loader because a per-loader cache hit would skip updates to the compiler's token and CSS state. Ordinary source modules still use Rspack's module cache and UnoCSS's token cache. Generated virtual CSS modules call `cacheable(false)` because their content depends on the compilation's token union; this allows Rspack's incremental code generation to observe updated styles. Other loaders can enable Rspack's per-loader cache independently.
+The plugin sets `use.cache: false` on its own loader because a per-loader hit skips token collection. Other loaders can enable their own caches. By default, virtual CSS modules call `cacheable(false)` so Rspack sees changes to the combined tokens.
+
+With Rspack's persistent cache, the loader saves each source module's extracted tokens, including classes added directly by transformers, in `module.buildInfo`. A new compiler restores those tokens from the current module graph before generating CSS. Unchanged source modules can skip the entire loader chain. Set `UNOCSS_RSPACK_PROFILE=json` to compare `extractCount` and `restoredCount`.
+
+The plugin appends a fingerprint to Rspack's `cache.version` and preserves the application's version. Upgrading from a cache without token metadata causes one cold build. Changing the source filters, config path, or UnoCSS version also invalidates the persistent graph. The loader tracks resolved UnoCSS config files and declared `configDeps` even with `watch: false`. For inline transformers that depend on other files or environment values, declare the files in `cache.buildDependencies` or update the application's `cache.version` when those inputs change.
+
+### Reusing Generated CSS
+
+For deterministic production builds, set a `generateCacheKey` and enable Rspack's persistent cache.
+
+```ts
+export default {
+  mode: "production",
+  cache: { type: "persistent", buildDependencies: ["./pnpm-lock.yaml"] },
+  plugins: [
+    new UnoCSSRspackNativePlugin({
+      generateCacheKey: `theme-v1-${process.env.THEME ?? "default"}`,
+    }),
+  ],
+};
+```
+
+The plugin checks the complete token set, including inline and filesystem content, and the separately imported layers. If every virtual CSS module has a matching fingerprint, Rspack reuses those modules and the plugin skips `uno.generate()`. A missing or outdated module triggers regeneration, including when the next stylesheet is empty. With `UNOCSS_RSPACK_PROFILE=json`, a hit reports `generateRestored: 1` and `generateCount: 0` on a fresh compiler.
+
+Change the key whenever untracked inputs change, including inline rules, preset options, environment values, and files read by custom functions. Changing the key invalidates the Rspack graph, including transformed JavaScript. Leave it unset if generation depends on time, remote data, or other inputs you cannot version reliably. Generation reuse stays off in watch mode, development builds, and Rspack 2.2's experimental `filesystem` backend. Source token restoration still works with either disk cache.
 
 ### Performance Expectations
 

@@ -1,20 +1,16 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import {
-  rspack,
-  type Compiler,
-  type Module,
-  type RspackPluginInstance,
-} from "@rspack/core";
+import type { Compiler, Module, RspackPluginInstance } from "@rspack/core";
 import {
   createSourceFilter,
   createUnoCSSNativeContext,
   type UnoCSSNativeContext,
 } from "./context.js";
 import {
-  createContextId,
   registerContext,
+  type RegisteredContext,
   unregisterContext,
 } from "./registry.js";
 import type {
@@ -32,6 +28,9 @@ import {
 export type { UnoCSSRspackNativePluginOptions } from "./types.js";
 
 type GenerateResult = Awaited<ReturnType<UnoCSSNativeContext["generate"]>>;
+type VirtualModules = InstanceType<
+  Compiler["rspack"]["experiments"]["VirtualModulesPlugin"]
+>;
 
 const loaderPath = fileURLToPath(new URL("./loader.mjs", import.meta.url));
 const initialLayers = ["preflights", "default", "shortcuts", "utilities"];
@@ -50,12 +49,14 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
   }
 
   apply(compiler: Compiler) {
+    // The virtual file store belongs to the host's copy of @rspack/core.
+    // A linked plugin can resolve a different copy with its own store.
+    const { rspack } = compiler;
     const options = resolveOptions(
       this.options,
       compiler.context,
       compiler.options.mode === "production",
     );
-    const unoId = createContextId();
     const context = createUnoCSSNativeContext(options);
 
     // Maps every virtual CSS path to the layer it represents. Seeded with the
@@ -67,7 +68,36 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
     const virtualCss = new Map(
       Array.from(pathLayers.keys(), (path) => [path, ""]),
     );
-    registerContext(unoId, context, virtualCss);
+    const cache = compiler.options.cache;
+    const persist = !!cache && cache.type !== "memory";
+    const entry: RegisteredContext = { context, virtualCss, persist };
+    const unoId = registerContext(compiler, entry);
+    let reuseCss = false;
+    if (persist) {
+      // Rspack creates its native compiler after the first beforeCompile.
+      // Wait for auto-discovery, then version the graph exactly once.
+      let initialized = false;
+      compiler.hooks.beforeCompile.tapPromise(this.name, async () => {
+        if (initialized) return;
+        initialized = true;
+        // Failed configs are reported by the loader and finishMake below.
+        await context.ready.catch(() => {});
+        // The 2.2 experimental filesystem cache can return stale CSS even
+        // after rebuildModule. Keep its CSS and watch builds non-cacheable.
+        reuseCss =
+          cache.type === "persistent" &&
+          options.minify &&
+          !compiler.watchMode &&
+          !!options.generateCacheKey;
+        const fingerprint = cacheFingerprint(
+          compiler,
+          options,
+          context,
+          reuseCss,
+        );
+        cache.version = `${cache.version ?? ""}|${unoId}:${fingerprint}`;
+      });
+    }
     const virtualModules = new rspack.experiments.VirtualModulesPlugin(
       Object.fromEntries(virtualCss),
     );
@@ -98,10 +128,13 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
       }
 
       const modified = watchCompiler.modifiedFiles;
-      if (!modified) return;
-      for (const file of context.configFiles) {
-        if (modified.has(file)) {
-          await context.reloadConfig();
+      for (const file of [
+        ...context.configFiles,
+        ...context.missingConfigFiles,
+      ]) {
+        if (modified?.has(file) || removed?.has(file)) {
+          // Let finishMake keep the failed config watched for recovery.
+          await context.reloadConfig().catch(() => {});
           break;
         }
       }
@@ -110,15 +143,18 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
       // keep serving stale tokens — a deleted file's classes would linger in the
       // generated CSS for the rest of the session.
       for (const file of context.filesystemFiles) {
-        if (modified.has(file) || (removed?.has(file) ?? false)) {
+        if (modified?.has(file) || removed?.has(file)) {
           context.invalidateExternalContent();
           break;
         }
       }
     });
 
-    compiler.hooks.thisCompilation.tap(this.name, (compilation) => {
-      compilation.hooks.finishModules.tapPromise(this.name, async (modules) => {
+    // Rspack 2.3 restricts rebuildModule to finishMake. Run after other
+    // plugins have had an opportunity to add entries to the graph.
+    compiler.hooks.finishMake.tapPromise(
+      { name: this.name, stage: Infinity },
+      async (compilation) => {
         try {
           await context.ready;
         } catch (error) {
@@ -133,6 +169,10 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
           if (options.watch) {
             for (const file of context.configFiles)
               compilation.fileDependencies.add(file);
+            if (compiler.watchMode)
+              compilation.missingDependencies.addAll(
+                context.missingConfigFiles,
+              );
           }
         }
 
@@ -143,9 +183,13 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
           layer: string;
         }> = [];
         const importedLayers = new Set<string>();
-        for (const module of modules) {
+        for (const module of compilation.modules) {
           if (!(module instanceof rspack.NormalModule)) continue;
-          const resource = module.resource;
+          // Match the loader's resourcePath, including for imports with a
+          // fragment. A query sub-request never contributes source tokens.
+          const data = module.resourceResolveData;
+          if (data?.query) continue;
+          const resource = data?.path ?? module.resource;
           if (typeof resource !== "string") continue;
           const layer = pathLayers.get(resource);
           if (layer !== undefined) {
@@ -153,6 +197,11 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
             if (layer !== LAYER_MARK_ALL) importedLayers.add(layer);
           } else if (context.shouldExtract(resource)) {
             currentModules.add(resource);
+            if (!persist || context.hasModule(resource)) continue;
+            const tokens: unknown = module.buildInfo[unoId];
+            if (Array.isArray(tokens)) {
+              context.restoreModuleTokens(resource, tokens);
+            }
           }
         }
         context.evictModulesNotIn(currentModules);
@@ -173,32 +222,84 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
         }
         if (cssModules.length === 0) return;
 
-        const result = await context.generate();
+        const input = context.getGenerationInput();
         const excludes = [...importedLayers];
-        for (const { module, resource, layer } of cssModules) {
-          const css = getLayerCss(result, layer, excludes);
-          if (virtualCss.get(resource) === css) continue;
-          virtualCss.set(resource, css);
-          // Re-run the CSS loader chain before sealing. The native parser,
-          // content hashes, CSS-only entries and HMR all see the final CSS.
-          // Serving it through the loader avoids virtual-file writes that
-          // would schedule an unnecessary second watch compilation.
-          await new Promise<void>((resolve, reject) => {
-            compilation.rebuildModule(module, (error) => {
-              if (error) reject(error);
-              else resolve();
-            });
-          });
+        // A separate layer import also changes what belongs in uno.css.
+        const generationKey =
+          reuseCss && !compiler.watchMode
+            ? JSON.stringify([input.hash, excludes.sort()])
+            : undefined;
+        if (
+          generationKey &&
+          cssModules.every(
+            ({ module }) => module.buildInfo[unoId] === generationKey,
+          )
+        ) {
+          if (context.profile.enabled) context.profile.generateRestored += 1;
+          return;
         }
-      });
-    });
 
-    compiler.hooks.shutdown.tap(this.name, () => unregisterContext(unoId));
+        const result = await context.generate(input);
+        entry.generationKey = generationKey;
+        try {
+          for (const { module, resource, layer } of cssModules) {
+            const css = getLayerCss(result, layer, excludes);
+            // A restored module can contain old styles even if the new CSS
+            // matches the empty placeholder. Always replace it on a miss.
+            if (!generationKey && virtualCss.get(resource) === css) continue;
+            virtualCss.set(resource, css);
+            // Re-run native CSS parsing, hashing and HMR in this compilation.
+            await new Promise<void>((resolve, reject) => {
+              compilation.rebuildModule(module, (error) => {
+                if (error) reject(error);
+                else resolve();
+              });
+            });
+          }
+        } finally {
+          entry.generationKey = undefined;
+        }
+      },
+    );
+
+    compiler.hooks.shutdown.tap(this.name, () =>
+      unregisterContext(compiler, unoId),
+    );
 
     if (context.profile.enabled) {
       reportProfileOnDone(compiler, context, this.name);
     }
   }
+}
+
+// A restored graph may skip rule matching entirely. File dependencies track
+// edits but cannot detect a switch to a different config or source filter.
+function cacheFingerprint(
+  compiler: Compiler,
+  options: ResolvedUnoCSSRspackNativePluginOptions,
+  context: UnoCSSNativeContext,
+  reuseCss: boolean,
+) {
+  const relative = (file: string) => path.relative(compiler.context, file);
+  const pattern = (value: string | RegExp) =>
+    typeof value === "string" ? value : [value.source, value.flags];
+  const input = [
+    context.uno?.version,
+    relative(options.root),
+    typeof options.configOrPath === "string"
+      ? relative(path.resolve(options.root, options.configOrPath))
+      : typeof options.configOrPath,
+    [...context.configFiles].map(relative).sort(),
+    options.include.map(pattern),
+    options.exclude.map(pattern),
+    options.autoCssRule,
+    options.lightningcss,
+    options.watch,
+    options.minify,
+    options.generateCacheKey,
+    reuseCss,
+  ];
+  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
 /**
@@ -230,8 +331,9 @@ function reportProfileOnDone(
         `  total build      ${totalMs.toFixed(0)}ms`,
         `  transform        ${p.transformMs.toFixed(0)}ms (${pct(p.transformMs)}, ${p.transformCount} modules)`,
         `  extract          ${p.extractMs.toFixed(0)}ms (${pct(p.extractMs)}, ${p.extractCount} modules)`,
+        `  restored         ${p.restoredCount} modules from disk cache`,
         `  loader total     ${loaderMs.toFixed(0)}ms (${pct(loaderMs)}) <- parallelizable (A2)`,
-        `  generate         ${p.generateMs.toFixed(0)}ms (${pct(p.generateMs)}, ${p.generateCount} calls, ${p.generateSkipped} cached) <- main-thread only`,
+        `  generate         ${p.generateMs.toFixed(0)}ms (${pct(p.generateMs)}, ${p.generateCount} calls, ${p.generateSkipped} in memory, ${p.generateRestored} from disk)`,
       ].join("\n"),
     );
     // Expose raw numbers so the benchmark harness can read them off stdout.
@@ -260,6 +362,7 @@ function resolveOptions(
     autoCssRule: options.autoCssRule ?? true,
     lightningcss: options.lightningcss ?? false,
     watch: options.watch ?? true,
+    generateCacheKey: options.generateCacheKey,
     minify,
   };
 }
@@ -282,11 +385,11 @@ function createVirtualCssModules(
 function replaceUnoRequests(
   compiler: Compiler,
   options: ResolvedUnoCSSRspackNativePluginOptions,
-  virtualModules: InstanceType<typeof rspack.experiments.VirtualModulesPlugin>,
+  virtualModules: VirtualModules,
   pathLayers: Map<string, string>,
   virtualCss: Map<string, string>,
 ) {
-  new rspack.NormalModuleReplacementPlugin(UNO_CSS_ID_RE, (data) => {
+  new compiler.rspack.NormalModuleReplacementPlugin(UNO_CSS_ID_RE, (data) => {
     const request = data.request;
     if (!isUnoCssId(request)) return;
 

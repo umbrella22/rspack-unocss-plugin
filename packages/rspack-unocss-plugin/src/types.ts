@@ -19,6 +19,12 @@ export interface UnoCSSRspackNativePluginOptions {
    */
   lightningcss?: boolean | LightningcssLoaderOptions;
   watch?: boolean;
+  /**
+   * Opt into reusing generated CSS across production builds with Rspack's
+   * persistent cache. Change this key when inline options, presets, or other
+   * inputs outside the tracked config files change. Disabled by default.
+   */
+  generateCacheKey?: string;
 }
 
 export interface ResolvedUnoCSSRspackNativePluginOptions {
@@ -32,4 +38,5 @@ export interface ResolvedUnoCSSRspackNativePluginOptions {
   lightningcss: boolean | LightningcssLoaderOptions;
   watch: boolean;
   minify: boolean;
+  generateCacheKey?: string;
 }

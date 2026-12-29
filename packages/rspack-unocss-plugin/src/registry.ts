@@ -1,37 +1,37 @@
+import type { Compiler } from "@rspack/core";
 import type { UnoCSSNativeContext } from "./context.js";
 
-/**
- * Shared registry that lets the Rspack loader reach the plugin instance's
- * UnoCSS context. Loaders run in the same Node process as the plugin, so both
- * sides import this module and resolve the same singleton map keyed by a unique
- * per-plugin id.
- */
-interface RegisteredContext {
+export interface RegisteredContext {
   context: UnoCSSNativeContext;
   virtualCss: Map<string, string>;
+  persist: boolean;
+  /** Set only while rebuilding the final, cacheable production styles. */
+  generationKey?: string;
 }
 
-const contexts = new Map<string, RegisteredContext>();
-
-let nextId = 0;
-
-export function createContextId() {
-  nextId += 1;
-  return `rspack-unocss-${process.pid}-${nextId}`;
-}
+// The config runner and the loader can import separate copies of this module.
+// They share the compiler, even when the config runner has its own module cache.
+const registry = Symbol.for("rspack-unocss-plugin.contexts");
+type UnoCompiler = Compiler & {
+  [registry]?: Map<string, RegisteredContext>;
+};
 
 export function registerContext(
-  id: string,
-  context: UnoCSSNativeContext,
-  virtualCss: Map<string, string>,
+  compiler: UnoCompiler,
+  entry: RegisteredContext,
 ) {
-  contexts.set(id, { context, virtualCss });
+  const contexts = (compiler[registry] ??= new Map());
+  // Also used as the buildInfo key. Keep it stable across processes while
+  // separating multiple plugin instances on the same compiler.
+  const id = `rspack-unocss-tokens-v1-${contexts.size}`;
+  contexts.set(id, entry);
+  return id;
 }
 
-export function getRegisteredContext(id: string) {
-  return contexts.get(id);
+export function getRegisteredContext(compiler: UnoCompiler, id: string) {
+  return compiler[registry]?.get(id);
 }
 
-export function unregisterContext(id: string) {
-  contexts.delete(id);
+export function unregisterContext(compiler: UnoCompiler, id: string) {
+  compiler[registry]?.delete(id);
 }
