@@ -12,10 +12,10 @@ catalog:
   "@rspack/dev-server": ^2.2.1
 
   # UnoCSS
-  unocss: 66.10.5
-  "@unocss/config": 66.10.5
-  "@unocss/preset-wind4": 66.10.5
-  "@unocss/webpack": 66.10.5
+  unocss: 66.15.0
+  "@unocss/config": 66.15.0
+  "@unocss/preset-wind4": 66.15.0
+  "@unocss/webpack": 66.15.0
 
   # Vue
   vue: ^3.5.43

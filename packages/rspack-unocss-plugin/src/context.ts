@@ -6,7 +6,12 @@ import { loadConfig } from "@unocss/config";
 import fg from "fast-glob";
 import picomatch from "picomatch";
 import { createGenerator, type UnoGenerator } from "unocss";
-import { applyTransformers, type TransformResult } from "./transformers.js";
+import { UnoProfile } from "./profile.js";
+import {
+  applyTransformers,
+  codeForExtraction,
+  type TransformResult,
+} from "./transformers.js";
 import type { ResolvedUnoCSSRspackNativePluginOptions } from "./types.js";
 import { isVirtualUnoPath, LAYER_MARK_ALL } from "./virtual.js";
 
@@ -16,6 +21,7 @@ import { isVirtualUnoPath, LAYER_MARK_ALL } from "./virtual.js";
  */
 export interface GeneratedCss {
   readonly css: string;
+  readonly matched: ReadonlySet<string>;
   getLayer(name?: string): string | undefined;
   getLayers(includes?: string[], excludes?: string[]): string;
 }
@@ -39,7 +45,7 @@ export interface UnoCSSNativeContext {
   readonly missingConfigFiles: Set<string>;
   /** Files matched by `content.filesystem`, registered as watch dependencies. */
   readonly filesystemFiles: Set<string>;
-  /** Cumulative timings, populated only when profiling is enabled. */
+  /** Cumulative counters and current build metrics for opt-in profiling. */
   readonly profile: UnoProfile;
   reloadConfig(): Promise<void>;
   shouldExtract(file: string): boolean;
@@ -66,29 +72,6 @@ export interface UnoCSSNativeContext {
   getGenerationInput(): GenerationInput;
   generate(input?: GenerationInput): Promise<GeneratedCss>;
 }
-
-/**
- * Cumulative wall-clock spent in each phase of the pipeline, used to decide
- * whether moving extraction off the main thread (A2) is worthwhile. `transform`
- * is generator-dependent; `extract` is the candidate-token scan that could run
- * in a worker; `generate` is the inherently main-thread CSS build.
- */
-export interface UnoProfile {
-  enabled: boolean;
-  transformMs: number;
-  extractMs: number;
-  generateMs: number;
-  transformCount: number;
-  extractCount: number;
-  restoredCount: number;
-  /** Builds that reused the virtual CSS modules from Rspack's disk cache. */
-  generateRestored: number;
-  generateCount: number;
-  /** Times `generate()` reused the cached result instead of re-running. */
-  generateSkipped: number;
-}
-
-const profilingEnabled = Boolean(process.env.UNOCSS_RSPACK_PROFILE);
 
 const defaultExtensions = [
   "vue",
@@ -125,18 +108,7 @@ export function createUnoCSSNativeContext(
   const externalTokens = new Map<string, Set<string>>();
   let externalExtracted = false;
 
-  const profile: UnoProfile = {
-    enabled: profilingEnabled,
-    transformMs: 0,
-    extractMs: 0,
-    generateMs: 0,
-    transformCount: 0,
-    extractCount: 0,
-    restoredCount: 0,
-    generateRestored: 0,
-    generateCount: 0,
-    generateSkipped: 0,
-  };
+  const profile = new UnoProfile();
 
   // Cache for `generate()`: a changed config bumps `configVersion`, and the
   // token-union hash captures every class that would feed the generator. When
@@ -224,23 +196,23 @@ export function createUnoCSSNativeContext(
     const tokens = new Set<string>();
     const result = await applyTransformers(code, id, { uno, tokens });
     if (profile.enabled) {
-      profile.transformMs += performance.now() - t0;
-      profile.transformCount += 1;
+      profile.totals.transformMs += performance.now() - t0;
+      profile.totals.transformCount += 1;
     }
     const e0 = profile.enabled ? performance.now() : 0;
     await extractTokens(uno, result.code, id, tokens);
     moduleSources.set(id, code);
     moduleTokens.set(id, tokens);
     if (profile.enabled) {
-      profile.extractMs += performance.now() - e0;
-      profile.extractCount += 1;
+      profile.totals.extractMs += performance.now() - e0;
+      profile.totals.extractCount += 1;
     }
     return { ...result, tokens };
   }
 
   function restoreModuleTokens(id: string, tokens: string[]) {
     moduleTokens.set(id, tokens);
-    if (profile.enabled) profile.restoredCount += 1;
+    if (profile.enabled) profile.totals.restoredCount += 1;
   }
 
   function removeModule(id: string) {
@@ -341,6 +313,7 @@ export function createUnoCSSNativeContext(
   }
 
   function getGenerationInput(): GenerationInput {
+    const start = profile.enabled ? performance.now() : 0;
     const tokens = new Set<string>();
     for (const set of moduleTokens.values()) {
       for (const token of set) tokens.add(token);
@@ -351,8 +324,29 @@ export function createUnoCSSNativeContext(
 
     // Cache hits can arrive in a different order from loader completions.
     // Give UnoCSS the same order as the hash to keep CSS content hashes stable.
+    const unionEnd = profile.enabled ? performance.now() : 0;
     const sorted = [...tokens].sort();
-    return { tokens: sorted, hash: hashTokens(sorted) };
+    const sortEnd = profile.enabled ? performance.now() : 0;
+    const hash = hashTokens(sorted);
+    if (profile.enabled) {
+      profile.input = {
+        tokens,
+        modules: moduleTokens,
+        external: externalTokens,
+        filesystem: filesystemFiles,
+        timings: {
+          tokenUnionMs: unionEnd - start,
+          tokenSortMs: sortEnd - unionEnd,
+          tokenHashMs: performance.now() - sortEnd,
+        },
+      };
+      profile.reason = !lastGenerateKey
+        ? "initial"
+        : lastGenerateKey.startsWith(`${configVersion}:`)
+          ? "tokens-changed"
+          : "config-changed";
+    }
+    return { tokens: sorted, hash };
   }
 
   async function generate(input?: GenerationInput) {
@@ -360,7 +354,11 @@ export function createUnoCSSNativeContext(
     const { tokens, hash } = input ?? getGenerationInput();
     const key = `${configVersion}:${hash}`;
     if (key === lastGenerateKey && lastGenerateResult) {
-      if (profile.enabled) profile.generateSkipped += 1;
+      if (profile.enabled) {
+        profile.totals.generateSkipped += 1;
+        profile.reason = "memory-hit";
+        profile.matched = lastGenerateResult.matched;
+      }
       return lastGenerateResult;
     }
 
@@ -369,8 +367,9 @@ export function createUnoCSSNativeContext(
       minify: options.minify,
     });
     if (profile.enabled) {
-      profile.generateMs += performance.now() - g0;
-      profile.generateCount += 1;
+      profile.totals.generateMs += performance.now() - g0;
+      profile.totals.generateCount += 1;
+      profile.matched = result.matched;
     }
     lastGenerateKey = key;
     lastGenerateResult = result;
@@ -418,7 +417,8 @@ async function extractTokens(
 ) {
   // Extract into the provided set so callers can merge transformer-added tokens
   // (handed to the transformer context) with extractor-found tokens in one set.
-  await uno.applyExtractors(code, id, into);
+  const source = codeForExtraction(code);
+  if (source !== undefined) await uno.applyExtractors(source, id, into);
   return into;
 }
 

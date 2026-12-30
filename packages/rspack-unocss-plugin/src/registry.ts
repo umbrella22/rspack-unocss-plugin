@@ -23,7 +23,8 @@ export function registerContext(
   const contexts = (compiler[registry] ??= new Map());
   // Also used as the buildInfo key. Keep it stable across processes while
   // separating multiple plugin instances on the same compiler.
-  const id = `rspack-unocss-tokens-v1-${contexts.size}`;
+  // v1 could persist tokens from ignored files and skipped regions.
+  const id = `rspack-unocss-tokens-v2-${contexts.size}`;
   contexts.set(id, entry);
   return id;
 }

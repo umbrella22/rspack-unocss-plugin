@@ -1,5 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  realpath,
+  rm,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -99,6 +106,103 @@ function css(assets) {
     .map(([, source]) => source)
     .join("\n");
 }
+
+function captureProfiles(t) {
+  const original = process.env.UNOCSS_RSPACK_PROFILE;
+  process.env.UNOCSS_RSPACK_PROFILE = "json";
+  t.after(() => {
+    if (original === undefined) delete process.env.UNOCSS_RSPACK_PROFILE;
+    else process.env.UNOCSS_RSPACK_PROFILE = original;
+  });
+  const entries = [];
+  const prefix = "UNOCSS_PROFILE_JSON ";
+  const plugin = {
+    apply(compiler) {
+      compiler.hooks.infrastructureLog.tap(
+        "ProfileTest",
+        (name, _type, args) => {
+          if (name !== "UnoCSSRspackNativePlugin") return;
+          if (args[0].startsWith(prefix))
+            entries.push(JSON.parse(args[0].slice(prefix.length)));
+          return true;
+        },
+      );
+    },
+  };
+  return { entries, plugin };
+}
+
+test("JSON profile distinguishes disk hits and input changes without leaking tokens", async (t) => {
+  const root = await project({
+    "main.js": 'import "uno.css"; console.log("keep private-word");',
+    "private-page.html": "keep filesystem-word",
+  });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { entries, plugin } = captureProfiles(t);
+  const options = {
+    generateCacheKey: "profile",
+    configOrPath: {
+      presets: [],
+      content: { inline: ["inline-word"], filesystem: ["private-page.html"] },
+      safelist: ["safe"],
+      extractorDefault: false,
+      extractors: [
+        {
+          name: "words",
+          extract: ({ code }) => code.match(/keep|[a-z]+-word/g) ?? [],
+        },
+      ],
+      rules: ["keep", "safe", "private-word"].map((name) => [
+        name,
+        { display: "flex" },
+      ]),
+    },
+  };
+  const config = {
+    mode: "production",
+    cache: { type: "persistent" },
+    plugins: [plugin],
+  };
+  const run = () => build(root, options, config);
+  const first = await run();
+  const initial = entries[0];
+  assert.equal(initial.generateReason, "initial");
+  assert.equal(initial.candidateTokens, 4);
+  assert.equal(initial.matchedTokens, 2);
+  assert.equal(initial.matchRatio, 0.5);
+  assert.equal(initial.addedTokens, null);
+  assert.equal(initial.tokensByType[".js"].exclusiveMatchedTokens, 1);
+  assert.equal(initial.tokensByType.inline.modules, 1);
+  assert.equal(initial.tokensByType.filesystem.candidateTokens, 2);
+  assert.ok(
+    initial.tokenHashMs >= 0 &&
+      initial.tokenSortMs >= 0 &&
+      initial.tokenUnionMs >= 0,
+  );
+  assert.deepEqual(await run(), first);
+  assert.equal(entries[1].generateReason, "disk-hit");
+  assert.equal(entries[1].build.generateCount, 0);
+  assert.equal(entries[1].matchedTokens, null);
+  assert.equal(entries[1].matchRatio, null);
+  assert.equal(entries[1].tokensByType[".js"].matchedTokens, null);
+  await writeFile(
+    path.join(root, "main.js"),
+    'import "uno.css"; console.log("keep");',
+  );
+  await run();
+  assert.equal(entries[2].generateReason, "tokens-changed");
+  assert.equal(entries[2].matchedTokens, 1);
+  await writeFile(
+    path.join(root, "main.js"),
+    'import "uno.css"; import "uno:default.css"; console.log("keep");',
+  );
+  await run();
+  assert.equal(entries[3].generateReason, "layers-changed");
+  assert.doesNotMatch(
+    JSON.stringify(entries),
+    /private-word|private-page|inline-word|filesystem-word/,
+  );
+});
 
 test("production compilation resolves aliases, custom layers and transformed tokens", async (t) => {
   const root = await project({
@@ -339,6 +443,118 @@ for (const experiments of [{}, { newCache: true }]) {
   });
 }
 
+for (const shape of ["preprocess", "rule"]) {
+  test(`unmatched ${shape} side effects survive partial and full disk hits`, async (t) => {
+    const root = await project({
+      "main.js": 'import "uno.css"; import "./child.js";',
+      "child.js": 'console.log("need-reset");',
+    });
+    t.after(() => rm(root, { recursive: true, force: true }));
+    let generations = 0;
+    const extracted = [];
+    const run = async () => {
+      // Each compiler gets fresh closures, like separate CLI processes.
+      let seen = false;
+      const record = () => {
+        seen = true;
+      };
+      const options = {
+        generateCacheKey: "side-effects",
+        configOrPath: {
+          presets: [],
+          transformers: [
+            {
+              name: "record",
+              transform(_code, id) {
+                extracted.push(path.basename(id));
+              },
+            },
+          ],
+          preprocess:
+            shape === "preprocess"
+              ? [
+                  (token) => {
+                    if (token === "need-reset") record();
+                    return token;
+                  },
+                ]
+              : [],
+          rules: shape === "rule" ? [[/^need-reset$/, record]] : [],
+          preflights: [
+            {
+              getCSS() {
+                generations++;
+                return seen ? ".reset { display: flex }" : "";
+              },
+            },
+          ],
+        },
+      };
+      return css(
+        await build(root, options, {
+          mode: "production",
+          cache: { type: "persistent" },
+        }),
+      );
+    };
+    assert.match(await run(), /display:flex/);
+    extracted.length = 0;
+    await writeFile(
+      path.join(root, "main.js"),
+      'import "uno.css"; import "./child.js"; console.log("unrelated");',
+    );
+    assert.match(await run(), /display:flex/);
+    assert.deepEqual(extracted.splice(0), ["main.js"]);
+    assert.match(await run(), /display:flex/);
+    assert.deepEqual(extracted, []);
+    assert.equal(generations, 2);
+    await writeFile(path.join(root, "child.js"), 'console.log("gone");');
+    assert.doesNotMatch(await run(), /display:flex/);
+  });
+}
+
+test("ignore and skip comments survive disk hits, external extraction and removal", async (t) => {
+  const ignored = '/* @unocss-ignore */ console.log("ignored");';
+  const root = await project({
+    "main.js": 'import "uno.css"; import "./child.js"; console.log("visible");',
+    "child.js": ignored,
+    "external.html":
+      "<!-- @unocss-skip-start --> external <!-- @unocss-skip-end -->",
+  });
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const run = () =>
+    build(
+      root,
+      {
+        generateCacheKey: "comments",
+        configOrPath: {
+          presets: [],
+          rules: ["visible", "ignored", "inline", "external"].map((name) => [
+            name,
+            { display: "block" },
+          ]),
+          content: {
+            inline: [
+              "/* @unocss-ignore */ inline",
+              "/* @unocss-skip-start */ inline /* @unocss-skip-end */",
+            ],
+            filesystem: ["external.html"],
+          },
+        },
+      },
+      { mode: "production", cache: { type: "persistent" } },
+    );
+  const initial = await run();
+  assert.match(css(initial), /\.visible/);
+  assert.doesNotMatch(css(initial), /ignored|external|inline/);
+  assert.match(initial["main.js"], /ignored/);
+  assert.deepEqual(await run(), initial);
+  await writeFile(path.join(root, "child.js"), 'console.log("ignored");');
+  assert.match(css(await run()), /\.ignored/);
+  await writeFile(path.join(root, "child.js"), ignored);
+  assert.deepEqual(await run(), initial);
+});
+
 test("generated CSS caching is opt-in and respects dynamic config when disabled", async (t) => {
   const root = await project({ "main.js": 'import "uno.css";' });
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -475,7 +691,10 @@ test("Rspack CSS-only entries emit UnoCSS without a JavaScript bundle", async (t
 function watchProject(t, root, options, config) {
   const { compiler, assets } = createCompiler(root, options, {
     ...config,
-    plugins: [new rspack.HotModuleReplacementPlugin()],
+    plugins: [
+      new rspack.HotModuleReplacementPlugin(),
+      ...(config?.plugins ?? []),
+    ],
   });
   const queue = [];
   let pending;
@@ -520,6 +739,57 @@ function hotUpdate(assets) {
 }
 
 test(
+  "watch profiles include per-build counters, token deltas and config reloads",
+  { timeout: 20000 },
+  async (t) => {
+    const root = await project({
+      "main.js": 'import "uno.css"; console.log("red");',
+      "uno.config.ts": 'export default { rules: [["red", { color: "red" }]] };',
+    });
+    // Watchpack can report a freshly created config on the first unrelated
+    // edit if its timestamp overlaps the watcher's initial scan.
+    const older = new Date(Date.now() - 60000);
+    await utimes(path.join(root, "uno.config.ts"), older, older);
+    const { entries, plugin } = captureProfiles(t);
+    const next = watchProject(
+      t,
+      root,
+      { configOrPath: "./uno.config.ts" },
+      { plugins: [plugin] },
+    );
+    await next();
+    await writeFile(
+      path.join(root, "main.js"),
+      'import "uno.css";  console.log("red");',
+    );
+    await next();
+    assert.equal(entries[1].generateReason, "memory-hit");
+    assert.equal(entries[1].generateCount, 1);
+    assert.equal(entries[1].build.generateCount, 0);
+    assert.equal(entries[1].build.generateSkipped, 1);
+    assert.equal(entries[1].addedTokens, 0);
+    assert.equal(entries[1].matchedTokens, 1);
+    await writeFile(
+      path.join(root, "main.js"),
+      'import "uno.css"; console.log("blue");',
+    );
+    await next();
+    assert.equal(entries[2].generateReason, "tokens-changed");
+    assert.equal(entries[2].addedTokens, 1);
+    assert.equal(entries[2].removedTokens, 1);
+    assert.equal(entries[2].build.extractCount, 1);
+    assert.equal(entries[2].matchedTokens, 0);
+    await writeFile(
+      path.join(root, "uno.config.ts"),
+      'export default { rules: [["blue", { color: "blue" }]] };',
+    );
+    await next();
+    assert.equal(entries[3].generateReason, "config-changed");
+    assert.equal(entries[3].matchedTokens, 1);
+  },
+);
+
+test(
   "filesystem-only edits and deletions update CSS through HMR",
   { timeout: 20000 },
   async (t) => {
@@ -550,6 +820,40 @@ test(
     const removed = await next();
     assert.doesNotMatch(css(removed.assets), /color:/);
     assert.ok(hotUpdate(removed.assets).css?.c?.length);
+  },
+);
+
+test(
+  "HMR drops and restores tokens when ignore or skip markers change",
+  { timeout: 20000 },
+  async (t) => {
+    const source = 'console.log("hidden");';
+    const root = await project({
+      "main.js": 'import "uno.css"; import "./child.js"; console.log("kept");',
+      "child.js": source,
+    });
+    const next = watchProject(t, root, {
+      configOrPath: {
+        presets: [],
+        rules: [
+          ["kept", { display: "grid" }],
+          ["hidden", { color: "red" }],
+        ],
+      },
+    });
+    assert.match(css((await next()).assets), /color:\s*red/);
+    for (const marked of [
+      `// @unocss-ignore\n${source}`,
+      `/* @unocss-skip-start */${source}/* @unocss-skip-end */`,
+    ]) {
+      for (const text of [marked, source]) {
+        await writeFile(path.join(root, "child.js"), text);
+        const { assets } = await next();
+        assert.match(css(assets), /display:\s*grid/);
+        assert.equal(/color:\s*red/.test(css(assets)), text === source);
+        assert.ok(hotUpdate(assets).css?.c?.length);
+      }
+    }
   },
 );
 

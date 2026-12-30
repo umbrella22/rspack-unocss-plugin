@@ -1,3 +1,4 @@
+import { SourceMap } from "node:module";
 import { describe, expect, it } from "vitest";
 import {
   createGenerator,
@@ -143,12 +144,43 @@ describe("applyTransformers", () => {
     );
   });
 
+  it("preserves placeholder-like source text and maps the line after a skip region", async () => {
+    const uno = await createUno();
+    const region =
+      "@unocss-skip-start */\r\nhover:(p-2 m-1)\r\n/* @unocss-skip-end";
+    const marker = "@skip-0__";
+    const literal =
+      marker + region.slice(marker.length).replace(/[^\r\n]/g, " ");
+    const code = [
+      `/* ${literal} */`,
+      `/* ${region} */`,
+      `<div class="hover:(flex italic)">target</div>`,
+      "/* @unocss-skip-start",
+    ].join("\r\n");
+    const result = await applyTransformers(code, "App.vue", {
+      uno,
+      tokens: new Set<string>(),
+    });
+    expect(result.code).toBe(
+      code.replace("hover:(flex italic)", "hover:flex hover:italic"),
+    );
+    const map = new SourceMap(JSON.parse(result.map!.toString()));
+    const line = code
+      .split("\r\n")
+      .findIndex((text) => text.includes("target"));
+    const column = result.code.split("\r\n")[line].indexOf("target");
+    expect(map.findEntry(line, column)).toMatchObject({
+      originalLine: line,
+      originalColumn: code.split("\r\n")[line].indexOf("target"),
+    });
+  });
+
   it("preserves dollar replacement sequences inside skip regions", async () => {
     const uno = await createUno();
     // A skip region containing literal `$` substitution patterns. Using
     // `replaceAll(placeholder, original)` would run the original through
     // `GetSubstitution`, silently turning "$1" into "" (empty capture) and
-    // mangling the fenced source. split/join leaves it verbatim.
+    // mangling the fenced source. A replacement callback leaves it verbatim.
     const code = [
       `/* @unocss-skip-start */`,
       `const re = str.replace(/foo/g, "$1 $& $$ $'");`,

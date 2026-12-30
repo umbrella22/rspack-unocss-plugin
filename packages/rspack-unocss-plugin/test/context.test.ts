@@ -179,6 +179,82 @@ describe("reloadConfig", () => {
 });
 
 describe("transform tokens", () => {
+  it("skips ignored files even for extractors that unconditionally add tokens", async () => {
+    const calls: string[] = [];
+    const context = createUnoCSSNativeContext(
+      resolveOptions({
+        configOrPath: {
+          transformers: [
+            {
+              name: "record",
+              transform: () => {
+                calls.push("transform");
+              },
+            },
+          ],
+          extractors: [
+            {
+              name: "always",
+              extract: () => {
+                calls.push("extract");
+                return ["inferred"];
+              },
+            },
+          ],
+        },
+      }),
+    );
+    const code = "/* @unocss-ignore */\nconsole.log('hidden')";
+    const result = await context.transformModule(code, "a.ts");
+    expect(result.code).toBe(code);
+    expect(result.tokens.size).toBe(0);
+    expect(calls).toEqual([]);
+  });
+
+  it("extracts transformed text outside fences and keeps injected tokens", async () => {
+    const context = createUnoCSSNativeContext(
+      resolveOptions({
+        configOrPath: {
+          transformers: [
+            {
+              name: "replace",
+              transform(code, _id, ctx) {
+                code.replaceAll("before", "after");
+                ctx.tokens.add("injected");
+              },
+            },
+          ],
+        },
+      }),
+    );
+    const fence =
+      "/* @unocss-skip-start */\nbefore hidden\n/* @unocss-skip-end */";
+    const result = await context.transformModule(`${fence}\nbefore`, "a.ts");
+    expect(result.code).toBe(`${fence}\nafter`);
+    expect(result.map?.mappings.split(";").length).toBeGreaterThanOrEqual(4);
+    expect([...result.tokens].filter(Boolean).sort()).toEqual([
+      "after",
+      "injected",
+    ]);
+  });
+
+  it("handles multiple, adjacent and unterminated blocks without transformers", async () => {
+    const context = createUnoCSSNativeContext(resolveOptions());
+    const code = [
+      "left/* @unocss-skip-start */hidden/* @unocss-skip-end */right",
+      "<!-- @unocss-skip-start -->hidden<!-- @unocss-skip-end -->",
+      "// @unocss-skip-start\nhidden\n// @unocss-skip-end",
+      "kept /* @unocss-skip-start */ hidden",
+    ].join("\n");
+    const result = await context.transformModule(code, "a.vue");
+    expect(result.code).toBe(code);
+    expect([...result.tokens].filter(Boolean).sort()).toEqual([
+      "kept",
+      "left",
+      "right",
+    ]);
+  });
+
   it("keeps tokens added by a transformer that does not rewrite the code", async () => {
     // Exercises the UnoCSS `context.tokens` contract: a transformer may infer a
     // class and register it via `ctx.tokens.add(...)` without writing it into

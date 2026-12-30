@@ -10,6 +10,7 @@
   "scripts": {
     "build": "pnpm --filter rspack-unocss-plugin build",
     "test": "pnpm --filter rspack-unocss-plugin test",
+    "test:consumer": "pnpm --filter rspack-unocss-plugin test:consumer",
     "typecheck": "pnpm --filter rspack-unocss-plugin typecheck",
     "examples:build": "pnpm --filter './example/*' build",
     "example:build": "pnpm --filter rspack-vize-plugin-example build",
@@ -18,7 +19,8 @@
     "benchmark:build:local": "pnpm --filter benchmark-local-plugin build",
     "benchmark:build:official": "pnpm --filter benchmark-official-plugin build",
     "benchmark:build": "pnpm benchmark:build:local && pnpm benchmark:build:official",
-    "benchmark:ci": "node Benchmark/scripts/run-build-benchmark.mjs"
+    "benchmark:incremental": "pnpm build && node Benchmark/scripts/run-incremental-benchmark.mjs",
+    "benchmark:ci": "node Benchmark/scripts/run-build-benchmark.mjs && node Benchmark/scripts/run-incremental-benchmark.mjs"
   },
   "devDependencies": {
     "typescript": "catalog:"

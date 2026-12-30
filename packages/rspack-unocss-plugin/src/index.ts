@@ -158,6 +158,7 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
         try {
           await context.ready;
         } catch (error) {
+          if (context.profile.enabled) context.profile.reason = "config-error";
           compiler
             .getInfrastructureLogger(this.name)
             .warn(
@@ -225,9 +226,10 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
         const input = context.getGenerationInput();
         const excludes = [...importedLayers];
         // A separate layer import also changes what belongs in uno.css.
+        const tokenPrefix = `${input.hash}:`;
         const generationKey =
           reuseCss && !compiler.watchMode
-            ? JSON.stringify([input.hash, excludes.sort()])
+            ? tokenPrefix + JSON.stringify(excludes.sort())
             : undefined;
         if (
           generationKey &&
@@ -235,8 +237,25 @@ export class UnoCSSRspackNativePlugin implements RspackPluginInstance {
             ({ module }) => module.buildInfo[unoId] === generationKey,
           )
         ) {
-          if (context.profile.enabled) context.profile.generateRestored += 1;
+          if (context.profile.enabled) {
+            context.profile.totals.generateRestored += 1;
+            context.profile.reason = "disk-hit";
+          }
           return;
+        }
+
+        if (generationKey && context.profile.enabled) {
+          // A previous compiler leaves a hash and layer list, never the full
+          // token set. Only report the cause when a previous key is available.
+          for (const { module } of cssModules) {
+            const previous: unknown = module.buildInfo[unoId];
+            if (typeof previous !== "string" || previous === generationKey)
+              continue;
+            context.profile.reason = previous.startsWith(tokenPrefix)
+              ? "layers-changed"
+              : "tokens-changed";
+            break;
+          }
         }
 
         const result = await context.generate(input);
@@ -302,12 +321,6 @@ function cacheFingerprint(
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
-/**
- * Prints the cumulative UnoCSS pipeline timings against the total build time at
- * the end of each compilation. Enabled by `UNOCSS_RSPACK_PROFILE`; lets us see
- * what share of the build the loader-side work (transform + extract) actually
- * occupies before deciding whether to move extraction off the main thread.
- */
 function reportProfileOnDone(
   compiler: Compiler,
   context: UnoCSSNativeContext,
@@ -320,26 +333,23 @@ function reportProfileOnDone(
 
   compiler.hooks.done.tap(name, (stats) => {
     const totalMs = performance.now() - buildStart;
-    const p = context.profile;
-    const loaderMs = p.transformMs + p.extractMs;
-    const pct = (value: number) =>
-      totalMs > 0 ? `${((value / totalMs) * 100).toFixed(1)}%` : "n/a";
+    const metrics = context.profile.finishBuild();
+    const p = metrics.build;
     const logger = compiler.getInfrastructureLogger(name);
     logger.info(
       [
-        "UnoCSS profile (cumulative):",
+        `UnoCSS profile (${metrics.generateReason}):`,
         `  total build      ${totalMs.toFixed(0)}ms`,
-        `  transform        ${p.transformMs.toFixed(0)}ms (${pct(p.transformMs)}, ${p.transformCount} modules)`,
-        `  extract          ${p.extractMs.toFixed(0)}ms (${pct(p.extractMs)}, ${p.extractCount} modules)`,
+        `  transform        ${p.transformMs.toFixed(0)}ms (${p.transformCount} modules)`,
+        `  extract          ${p.extractMs.toFixed(0)}ms (${p.extractCount} modules)`,
         `  restored         ${p.restoredCount} modules from disk cache`,
-        `  loader total     ${loaderMs.toFixed(0)}ms (${pct(loaderMs)}) <- parallelizable (A2)`,
-        `  generate         ${p.generateMs.toFixed(0)}ms (${pct(p.generateMs)}, ${p.generateCount} calls, ${p.generateSkipped} in memory, ${p.generateRestored} from disk)`,
+        `  tokens           ${metrics.candidateTokens} candidates, ${metrics.matchedTokens ?? "n/a"} matched`,
+        `  generate         ${p.generateMs.toFixed(0)}ms (${p.generateCount} calls, ${p.generateSkipped} in memory, ${p.generateRestored} from disk)`,
       ].join("\n"),
     );
-    // Expose raw numbers so the benchmark harness can read them off stdout.
     if (process.env.UNOCSS_RSPACK_PROFILE === "json") {
       logger.info(
-        `UNOCSS_PROFILE_JSON ${JSON.stringify({ totalMs, ...p, statsHash: stats.hash })}`,
+        `UNOCSS_PROFILE_JSON ${JSON.stringify({ totalMs, ...metrics, statsHash: stats.hash })}`,
       );
     }
   });

@@ -40,6 +40,9 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Test packed npm and pnpm consumers
+        run: pnpm test:consumer
+
       - name: Build examples
         run: pnpm examples:build
 

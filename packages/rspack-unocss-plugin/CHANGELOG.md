@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.6.0](https://github.com/umbrella22/rspack-unocss-plugin/compare/v0.5.0...v0.6.0) (2026-12-30)
+
+### Upgrade Notes
+
+* Install `unocss` as a peer dependency (`^66.10.4`). The plugin uses the application's generator and configuration types. Keep standalone presets and transformers aligned with the application's UnoCSS version.
+* The `@rspack/core` peer range is now `>=2.2.6`. The minimum stays the same. This release was tested with Rspack 2.2.6, 2.3.6 and 2.3.7.
+* Existing persistent caches rebuild once to remove tokens previously collected from ignored source. No manual cache cleanup is required.
+
+### Bug Fixes
+
+* Honor `@unocss-ignore` and `@unocss-skip-start` / `@unocss-skip-end` during extraction from source modules, inline content and filesystem content. Preserve skipped source, source map positions and tokens added explicitly by transformers.
+
+### Profiling and Testing
+
+* Cover custom preprocessors and dynamic rules that use unmatched tokens to change preflight CSS. Regeneration continues to use the full candidate set.
+* Add per-build counters, candidate and match counts by source type, token changes, generation reasons and token merge, sort and hash timings to `UNOCSS_RSPACK_PROFILE=json`. Existing top-level phase counters remain cumulative.
+* Add incremental benchmarks for cross-process cache reuse, identifier edits, utility changes and CSS HMR across multiple entries and layers. Test the packed plugin with npm and pnpm across multiple host versions.
+* Update the workspace's UnoCSS packages and the plugin's `@unocss/config` dependency to 66.15.0.
+
 ## [0.5.0](https://github.com/umbrella22/rspack-unocss-plugin/compare/v0.4.0...v0.5.0) (2026-12-29)
 
 ### Features

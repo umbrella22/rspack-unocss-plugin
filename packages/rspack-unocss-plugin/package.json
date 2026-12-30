@@ -1,6 +1,6 @@
 {
   "name": "rspack-unocss-plugin",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "A native Rspack integration for UnoCSS that generates virtual UnoCSS styles and feeds them into Rspack's native CSS pipeline.",
   "homepage": "https://github.com/umbrella22/rspack-unocss-plugin",
   "keywords": [
@@ -51,6 +51,7 @@
     "build": "tsdown",
     "test": "vitest run && pnpm test:integration",
     "test:integration": "pnpm build && node --test test/rspack.integration.mjs",
+    "test:consumer": "pnpm build && node test/consumer.mjs",
     "typecheck": "tsc --noEmit",
     "prepublishOnly": "pnpm build"
   },
@@ -59,11 +60,11 @@
     "@unocss/config": "catalog:",
     "fast-glob": "^3.3.3",
     "magic-string": "^1.4.1",
-    "picomatch": "^4.0.7",
-    "unocss": "catalog:"
+    "picomatch": "^4.0.7"
   },
   "peerDependencies": {
-    "@rspack/core": "^2.2.6"
+    "@rspack/core": ">=2.2.6",
+    "unocss": "^66.10.4"
   },
   "devDependencies": {
     "@rspack/core": "catalog:",
@@ -71,6 +72,7 @@
     "@types/picomatch": "^4.0.3",
     "tsdown": "catalog:",
     "typescript": "catalog:",
+    "unocss": "catalog:",
     "vitest": "catalog:"
   }
 }

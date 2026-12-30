@@ -2,7 +2,7 @@
 
 A native Rspack integration for UnoCSS that generates virtual UnoCSS styles and feeds them into Rspack's native CSS pipeline.
 
-This package is designed for projects that want UnoCSS to work as a first-class Rspack plugin instead of going through the webpack compatibility integration. It provides `uno.css` virtual modules, layer-specific CSS entries, config loading, filesystem extraction, transformer execution, and automatic CSS rule integration for Rspack 2.2.6 and later within the 2.x release line.
+This package provides `uno.css` virtual modules, layer-specific CSS entries, config loading, filesystem extraction, transformer execution, and automatic CSS rule integration. It uses the application's Rspack compiler and requires `@rspack/core` 2.2.6 or later.
 
 > Status: this project is currently a focused native-integration prototype. The core virtual CSS, extraction, transformer, layer, watch dependency, benchmark, and example workflows are implemented. Some advanced parity features from the official webpack integration are still being refined.
 
@@ -52,7 +52,7 @@ Median delta: -28.26% versus @unocss/webpack/rspack
 pnpm benchmark:ci
 ```
 
-Default benchmark settings:
+The Vue comparison uses the following defaults.
 
 - Generates 10,000 Vue files at runtime.
 - Builds the local plugin project and official plugin project.
@@ -60,15 +60,21 @@ Default benchmark settings:
 - Reports average, median, minimum, and maximum build time.
 - Writes `Benchmark/results/benchmark-summary.md` and `Benchmark/results/benchmark-results.json`.
 
-Use smaller values for local smoke tests:
+### Incremental Builds
+
+`pnpm benchmark:ci` also runs the local incremental suite. Use `pnpm benchmark:incremental` to run it alone. Each round starts in a fresh temporary project with two entries, a separate utilities layer and 65,000 synthetic identifiers. The production steps start separate Node processes for cold and warm builds, an identifier change, and a utility addition and removal. The watch steps use one compiler and check CSS HMR manifests for unchanged tokens and utility edits.
+
+`BENCHMARK_TOKEN_COUNT` controls the number of synthetic identifiers. `BENCHMARK_RUNS` sets the number of rounds for both suites (default 3). The incremental suite writes per-build profiles and CSS hashes to `incremental.json` and median timings to `incremental.md` under `BENCHMARK_OUTPUT_DIR` (default `Benchmark/results`). Incremental timings cover Rspack's `compile` to `done` interval and exclude process startup and browser refresh. The Vue comparison measures full build commands.
+
+For a quick local check, reduce both fixture sizes.
 
 ```bash
-BENCHMARK_VUE_COUNT=100 BENCHMARK_RUNS=1 pnpm benchmark:ci
+BENCHMARK_VUE_COUNT=100 BENCHMARK_TOKEN_COUNT=1000 BENCHMARK_RUNS=1 pnpm benchmark:ci
 ```
 
 GitHub Actions support is provided in [`.github/workflows/benchmark.yml`](./.github/workflows/benchmark.yml). The workflow generates fixtures in CI instead of committing large generated files to the repository.
 
-Benchmark results should be interpreted as end-to-end Rspack build numbers. Vue loader, Rspack module graph creation, filesystem I/O, JavaScript minification, CSS processing, and UnoCSS generation all contribute to the total time. Small percentage differences are expected because the UnoCSS integration is only one part of the full build pipeline.
+Vue loader, Rspack module graph creation, filesystem I/O, JavaScript minification, CSS processing, and UnoCSS generation all contribute to the Vue comparison. Small percentage differences are expected because the UnoCSS integration is only one part of the full build pipeline.
 
 ## Core Value
 
@@ -130,9 +136,11 @@ Benchmark results should be interpreted as end-to-end Rspack build numbers. Vue 
 
 ## Requirements and Migration
 
-- Rspack **2.2.6+ within 2.x** (`@rspack/core: ^2.2.6`). Rspack 1.x is no longer supported.
+- The application supplies `@rspack/core` as a peer dependency (`>=2.2.6`). The peer range has no upper bound. The workspace lockfile keeps 2.2.6 for minimum-version tests. Check plugin compatibility when upgrading to a new major Rspack release.
 - Node.js **22.12+** for consumers. Workspace development requires **22.18+, 24.11+, or 26+** to run the current build tools; CI uses Node.js 24.
-- UnoCSS packages are aligned at **66.10.5**.
+- The application supplies `unocss` as a peer dependency (`^66.10.4`). This workspace develops and benchmarks against **66.15.0**.
+
+When upgrading from 0.5.0, declare `unocss` in the application and keep any separately installed presets and transformers on the same version. The plugin uses the application's generator and configuration types. An application pinned to an older compatible version keeps that engine. Check the CSS and rendered styles separately when upgrading presets, since a preset update can change the rules for existing classes.
 
 Remove `experiments: { css: true }` from Rspack configuration. Native CSS is configured through `module.rules`; the plugin still injects a fallback `css/auto` rule by default. Rspack's [v2 migration guide](https://rspack.rs/guide/migration/rspack_1.x) documents this change.
 
@@ -142,16 +150,16 @@ Rspack 2.2's [CSS HMR optimization](https://rspack.rs/blog/announcing-2-2#better
 
 ## Installation
 
-This repository is currently organized as a pnpm workspace. Inside this workspace, examples use the package through `workspace:*`.
+Install the plugin and both peers together in a new project. In an existing Rspack project with compatible peers, add just `rspack-unocss-plugin`.
 
 ```bash
-pnpm add rspack-unocss-plugin unocss
+pnpm add -D rspack-unocss-plugin "@rspack/core@>=2.2.6" unocss@^66.10.4
 ```
 
-Peer dependency:
+With npm, use the equivalent command.
 
 ```bash
-pnpm add -D @rspack/core
+npm install -D rspack-unocss-plugin "@rspack/core@>=2.2.6" unocss@^66.10.4
 ```
 
 For Vue projects, install the Rspack Vue loader as usual:
@@ -160,10 +168,10 @@ For Vue projects, install the Rspack Vue loader as usual:
 pnpm add -D rspack-vue-loader @rspack/cli
 ```
 
-Add the UnoCSS presets you need, for example:
+You can import `presetWind4` directly from `unocss`. If you use a standalone preset package, match the application version. For example, with UnoCSS 66.15.0 use the following command.
 
 ```bash
-pnpm add -D @unocss/preset-wind4
+pnpm add -D @unocss/preset-wind4@66.15.0
 ```
 
 ## Quick Start
@@ -489,9 +497,11 @@ The workspace uses pnpm 10.34.5 through the root `packageManager` field. Node.js
 pnpm build
 pnpm typecheck
 pnpm test
+pnpm test:consumer
 pnpm examples:build
 pnpm example:build
 pnpm example:dev
+pnpm benchmark:incremental
 pnpm benchmark:ci
 ```
 
@@ -509,6 +519,8 @@ pnpm test
 ```
 
 `pnpm test` runs unit tests, builds the package, and exercises the published ESM plugin and loader with real Rspack compilations. Integration tests cover layer deduplication, transformer output, filesystem and inline content, CSS-only entries, Lightning CSS, config-driven JavaScript changes, persistent cache hits across compilers, partial rebuilds and CSS HMR with the default watcher, native watcher and experimental new cache.
+
+`pnpm test:consumer` packs the plugin and installs the tarball in temporary npm and pnpm projects. It needs registry access for uncached dependencies. The tests check the published peer range, host resolution, TypeScript configuration and emitted JS and CSS across Rspack 2.2.6, 2.3.6 and 2.3.7 with multiple UnoCSS versions.
 
 ## Design Notes
 
@@ -539,6 +551,19 @@ This separation avoids forcing UnoCSS through PostCSS or webpack compatibility w
 
 The native integration deliberately avoids reading resources with query strings as files. The loader operates on the `source` Rspack passes in and skips sub-requests that carry a query, so Vue SFC style sub-requests (which are loader-generated module requests, not disk paths) never trigger `ENOENT`, while class tokens are still extracted from the actual `.vue` source module.
 
+### Ignoring Files and Regions
+
+`@unocss-ignore` skips both transformers and extraction for the whole file. Use `@unocss-skip-start` and `@unocss-skip-end` to exclude only a region. An unclosed region extends to the end of the file. These markers apply to source modules, `content.inline` and `content.filesystem`.
+
+```js
+const active = "flex"
+/* @unocss-skip-start */
+const example = "p-[113px]"
+/* @unocss-skip-end */
+```
+
+Here the extractor sees `flex`. The skipped lines remain in the source passed to subsequent loaders, and source maps preserve the positions of lines after the region. Other files, a safelist, or a transformer adding tokens explicitly can still request the same utility.
+
 ### Parallel Loaders
 
 Rspack lets individual loaders opt into worker-thread execution via the per-loader `parallel` option. Token extraction in this plugin relies on an in-process context shared between the loader and the plugin instance, which a worker thread cannot reach. The plugin therefore pins its own loader to the main thread (`parallel: false`) and warns loudly if it ever finds itself without that context.
@@ -551,7 +576,9 @@ The plugin sets `use.cache: false` on its own loader because a per-loader hit sk
 
 With Rspack's persistent cache, the loader saves each source module's extracted tokens, including classes added directly by transformers, in `module.buildInfo`. A new compiler restores those tokens from the current module graph before generating CSS. Unchanged source modules can skip the entire loader chain. Set `UNOCSS_RSPACK_PROFILE=json` to compare `extractCount` and `restoredCount`.
 
-The plugin appends a fingerprint to Rspack's `cache.version` and preserves the application's version. Upgrading from a cache without token metadata causes one cold build. Changing the source filters, config path, or UnoCSS version also invalidates the persistent graph. The loader tracks resolved UnoCSS config files and declared `configDeps` even with `watch: false`. For inline transformers that depend on other files or environment values, declare the files in `cache.buildDependencies` or update the application's `cache.version` when those inputs change.
+The plugin appends a fingerprint to Rspack's `cache.version` and preserves the application's version. **Expect one cold build after upgrading from 0.5.0 or earlier.** The new metadata version discards tokens that older versions could have extracted from ignored code. No manual cache cleanup is needed.
+
+Changing the source filters, config path, or UnoCSS version also invalidates the persistent graph. The loader tracks resolved UnoCSS config files and declared `configDeps` even with `watch: false`. For inline transformers that depend on other files or environment values, declare the files in `cache.buildDependencies` or update the application's `cache.version` when those inputs change.
 
 ### Reusing Generated CSS
 
@@ -573,11 +600,24 @@ The plugin checks the complete token set, including inline and filesystem conten
 
 Change the key whenever untracked inputs change, including inline rules, preset options, environment values, and files read by custom functions. Changing the key invalidates the Rspack graph, including transformed JavaScript. Leave it unset if generation depends on time, remote data, or other inputs you cannot version reliably. Generation reuse stays off in watch mode, development builds, and Rspack 2.2's experimental `filesystem` backend. Source token restoration still works with either disk cache.
 
+### Profiling
+
+Set `UNOCSS_RSPACK_PROFILE=1` for a summary after each compilation. Set `UNOCSS_RSPACK_PROFILE=json` to also log a `UNOCSS_PROFILE_JSON` record. The profile reports counts and timings without file paths, source text or raw tokens.
+
+| JSON fields | Meaning |
+| --- | --- |
+| `totalMs`, `build` | Time from Rspack's `compile` hook to `done` and the current build's phase counters and durations. The original top-level phase counters and durations remain cumulative for the compiler. Module timings can overlap. |
+| `candidateTokens`, `matchedTokens`, `matchRatio` | Distinct input tokens, how many UnoCSS matched, and their fraction. Safelist-only entries are excluded. A disk hit has no match data, so match counts and ratios are `null`. An empty input also has a `null` ratio. |
+| `tokensByType` | Counts by module extension, `other`, `inline` and `filesystem`. `exclusiveTokens` and `exclusiveMatchedTokens` count tokens found in just that group. Shared tokens can appear in multiple groups. |
+| `addedTokens`, `removedTokens` | Changes since the previous generation input on the same compiler. Both are `null` without a previous input, including on a fresh process. |
+| `generateReason` | `initial`, `tokens-changed`, `config-changed`, `layers-changed`, `memory-hit`, `disk-hit`, `no-css` or `config-error`. A fresh compiler with no prior key reports `initial`. |
+| `tokenUnionMs`, `tokenSortMs`, `tokenHashMs` | Time to merge, sort and fingerprint the input when a virtual stylesheet is present. These happen before the generation cache lookup. |
+
 ### Performance Expectations
 
 The plugin can reduce overhead caused by webpack compatibility behavior and provide a cleaner Rspack-native path. However, in full application builds the total runtime includes many shared costs outside UnoCSS. Benchmarks should therefore focus on stability, parity, and regression detection rather than assuming large end-to-end speedups in every project.
 
-In watch mode the plugin caches the generated CSS keyed by the union of extracted tokens (and the active config), so a rebuild that does not change which classes are present reuses the previous result instead of regenerating. This helps incremental rebuilds where edits do not alter the token set; it has no effect on a single production build.
+In watch mode the plugin reuses the generated CSS when the complete candidate set and active configuration stay the same. Renaming a JavaScript identifier can change this set even if the final CSS stays identical. An unmatched token can affect a custom preprocessor or dynamic rule and influence preflight CSS, so the plugin keeps those tokens for regeneration.
 
 ## Roadmap
 
@@ -600,7 +640,7 @@ Useful commands:
 pnpm test
 pnpm build
 pnpm example:build
-BENCHMARK_VUE_COUNT=100 BENCHMARK_RUNS=1 pnpm benchmark:ci
+BENCHMARK_VUE_COUNT=100 BENCHMARK_TOKEN_COUNT=1000 BENCHMARK_RUNS=1 pnpm benchmark:ci
 ```
 
 ## License
